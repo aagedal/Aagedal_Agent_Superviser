@@ -538,6 +538,8 @@ pub struct ChatWindow {
     diff_expanded_files: HashSet<String>,
     diff_copied_path: Option<String>,
     diff_confirm_discard: Option<String>,
+    /// Workspace app slug awaiting delete confirmation in the Preview dock.
+    confirm_delete_project_app: Option<String>,
     diff_untruncated_files: HashSet<String>,
     diff_show_filter: bool,
     diff_split_view: bool,
@@ -1915,6 +1917,7 @@ impl ChatWindow {
             diff_expanded_files: HashSet::new(),
             diff_copied_path: None,
             diff_confirm_discard: None,
+            confirm_delete_project_app: None,
             diff_untruncated_files: HashSet::new(),
             diff_show_filter: false,
             diff_split_view: false,
@@ -4474,7 +4477,10 @@ impl ChatWindow {
                                                         .px_1()
                                                         .text_size(px(10.0))
                                                         .text_color(p.muted)
-                                                        .child(format!("… +{diff_snippet_more} more changed line(s)")),
+                                                        .child(format!(
+                                                            "… +{diff_snippet_more} more changed line{}",
+                                                            if diff_snippet_more == 1 { "" } else { "s" }
+                                                        )),
                                                 )
                                             }),
                                     )
@@ -5244,6 +5250,7 @@ impl ChatWindow {
                                 .ghost()
                                 .xsmall()
                                 .label("×")
+                                .tooltip("Clear active skill")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_skill = None;
                                     cx.notify();
@@ -5312,6 +5319,7 @@ impl ChatWindow {
                                         .ghost()
                                         .xsmall()
                                         .label("×")
+                                        .tooltip("Remove thread reference")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pending_referenced_threads.retain(|t| {
                                                 !(t.project_id == pid_rm && t.session_id == sid_rm)
@@ -5419,6 +5427,7 @@ impl ChatWindow {
                                         .ghost()
                                         .xsmall()
                                         .label("×")
+                                        .tooltip("Remove quote")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.pending_quotes.retain(|x| x.id != rm_id);
@@ -5489,6 +5498,7 @@ impl ChatWindow {
                                         .ghost()
                                         .xsmall()
                                         .label("×")
+                                        .tooltip("Remove secret")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pending_secrets.retain(|x| x.id != rm_id);
                                             cx.notify();
@@ -5558,6 +5568,7 @@ impl ChatWindow {
                                         .ghost()
                                         .xsmall()
                                         .label("×")
+                                        .tooltip("Remove pasted text")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pending_pasted_texts.retain(|x| x.id != rm_id);
                                             cx.notify();
@@ -5596,6 +5607,7 @@ impl ChatWindow {
                                                 .ghost()
                                                 .xsmall()
                                                 .label("×")
+                                                .tooltip("Dismiss")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.attach_notice = None;
                                                     cx.notify();
@@ -11216,9 +11228,9 @@ impl Render for ChatWindow {
                                                 .hover(move |d| d.bg(p.hover))
                                                 .tooltip(move |w, cx| {
                                                     Tooltip::new(if open {
-                                                        "Hide Workspace Panel (⌘I)"
+                                                        "Hide Workspace Dock (⌘I)"
                                                     } else {
-                                                        "Show Workspace Panel (⌘I)"
+                                                        "Show Workspace Dock (⌘I)"
                                                     })
                                                     .build(w, cx)
                                                 })
@@ -11726,6 +11738,7 @@ impl Render for ChatWindow {
                                                 .ghost()
                                                 .xsmall()
                                                 .label("×")
+                                                .tooltip("Dismiss")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.stale_pin_warning = None;
                                                     cx.notify();
@@ -11775,6 +11788,7 @@ impl Render for ChatWindow {
                                                 .ghost()
                                                 .xsmall()
                                                 .label("×")
+                                                .tooltip("Dismiss")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.mid_thread_model_warning = None;
                                                     cx.notify();
@@ -12505,6 +12519,7 @@ impl Render for ChatWindow {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
+                                    .tooltip("Dismiss")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toast = None;
                                         cx.notify();
@@ -12582,8 +12597,10 @@ impl Render for ChatWindow {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::Close)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .tooltip("Close (Esc)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                         this.active_modal = None;
+                                                        this.focus_composer(window, cx);
                                                         cx.notify();
                                                     })),
                                             ),

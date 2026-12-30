@@ -1772,7 +1772,7 @@ impl ChatWindow {
                                                     .child({
                                                         let btn = Button::new("diff-scope-chat")
                                                             .xsmall()
-                                                            .label("This Chat");
+                                                            .label("This chat");
                                                         let btn = if scope == DiffScope::ThisChat {
                                                             btn.primary()
                                                         } else {
@@ -2902,6 +2902,7 @@ impl ChatWindow {
                     .ghost()
                     .disabled(matches.is_empty())
                     .label("↑")
+                    .tooltip("Previous match (⇧↵)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.step_transcript_find(false, window, cx);
                     })),
@@ -2912,6 +2913,7 @@ impl ChatWindow {
                     .ghost()
                     .disabled(matches.is_empty())
                     .label("↓")
+                    .tooltip("Next match (↵)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.step_transcript_find(true, window, cx);
                     })),
@@ -2921,6 +2923,7 @@ impl ChatWindow {
                     .xsmall()
                     .ghost()
                     .label("×")
+                    .tooltip("Close find (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_transcript_find(window, cx);
                     })),

@@ -469,8 +469,8 @@ impl SettingsWindow {
         let activity_detail = {
             let reqs = summary.model_requests.max(summary.total_requests);
             match summary.avg_tok_per_sec {
-                Some(tps) => format!("{reqs} reqs · avg {tps:.1} t/s"),
-                None => format!("{reqs} local reqs"),
+                Some(tps) => format!("{reqs} req{} · avg {tps:.1} t/s", if reqs == 1 { "" } else { "s" }),
+                None => format!("{reqs} local req{}", if reqs == 1 { "" } else { "s" }),
             }
         };
 

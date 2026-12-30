@@ -83,7 +83,7 @@ use crate::windows::{
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, SelectTab6, SelectTab7, SelectTab8, ToggleShortcutsHelp,
+    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ToggleShortcutsHelp,
 };
 
 /// Which top-level full-window view is hosting [`SettingsWindow`].
@@ -531,6 +531,8 @@ pub struct SettingsWindow {
     knowledge_auto_checked: bool,
     confirm_delete_knowledge: Option<String>,
     confirm_delete_pack: Option<String>,
+    confirm_remove_feed: Option<String>,
+    confirm_remove_mcp: Option<String>,
     confirm_clean_old_knowledge: Option<String>,
     confirm_delete_knowledge_snapshot: Option<(String, String)>,
     pending_knowledge_swap: Option<knowledge_tab::PendingDeleteFirstUpdate>,
@@ -1254,6 +1256,8 @@ impl SettingsWindow {
             knowledge_auto_checked: false,
             confirm_delete_knowledge: None,
             confirm_delete_pack: None,
+            confirm_remove_feed: None,
+            confirm_remove_mcp: None,
             confirm_clean_old_knowledge: None,
             confirm_delete_knowledge_snapshot: None,
             pending_knowledge_swap: None,
@@ -2936,6 +2940,9 @@ impl SettingsWindow {
             || self.confirm_delete_speech_model.take().is_some()
             || self.confirm_delete_knowledge.take().is_some()
             || self.confirm_delete_pack.take().is_some()
+            || self.confirm_remove_feed.take().is_some()
+            || self.confirm_remove_mcp.take().is_some()
+            || std::mem::take(&mut self.confirm_clear_speech_vocab)
             || self.confirm_clean_old_knowledge.take().is_some()
             || self.confirm_delete_knowledge_snapshot.take().is_some()
             || self.pending_knowledge_swap.take().is_some()
@@ -5770,6 +5777,9 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
                 this.select_tab_index(7, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectTab9, window, cx| {
+                this.select_tab_index(8, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
                 this.cycle_tab(-1, window, cx);
             }))
@@ -5933,7 +5943,7 @@ impl Render for SettingsWindow {
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match surface {
                     SettingsSurface::Settings => {
-                        "Shortcuts: ⌘1–8 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search active tab · ⌘S / ⌘↵ save project · PgUp/PgDn scroll · ⌘/ shortcuts · Esc back/return"
+                        "Shortcuts: ⌘1–9 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search active tab · ⌘S / ⌘↵ save project · PgUp/PgDn scroll · ⌘/ shortcuts · Esc back/return"
                     }
                     SettingsSurface::Server => {
                         "Shortcuts: ⌘1–2 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘, Settings · ⌘F search models · PgUp/PgDn scroll · ⌘/ shortcuts"

@@ -194,7 +194,7 @@ fn render_mode_switcher_with_style(
             IconName::BookOpen,
             label_for(NavView::Learn, "Learn"),
             active == NavView::Learn,
-            "Learn: interactive concept map & shell command explainer (⌘⇧L)",
+            "Learn: interactive concept map & shell command explainer (⌘⌥L)",
             NavView::Learn,
             p,
         ))

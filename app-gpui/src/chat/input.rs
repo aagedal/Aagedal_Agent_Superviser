@@ -2963,6 +2963,8 @@ impl ChatWindow {
             || self.confirm_git_merge.take().is_some()
             || self.desk_confirm_delete_meeting.take().is_some()
             || self.desk_confirm_delete_deck.take().is_some()
+            || self.confirm_delete_project_app.take().is_some()
+            || self.diff_confirm_discard.take().is_some()
         {
             self.focus_composer(window, cx);
             cx.notify();

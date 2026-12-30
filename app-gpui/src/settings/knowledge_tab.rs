@@ -1668,6 +1668,9 @@ impl SettingsWindow {
                                                         downloading
                                                             || entry.acquisition_url.is_none(),
                                                     )
+                                                    .when(entry.acquisition_url.is_none(), |b| {
+                                                        b.tooltip("This catalog entry has no download link")
+                                                    })
                                                     .label(if downloading {
                                                         "Downloading…"
                                                     } else if already {
@@ -1883,7 +1886,10 @@ impl SettingsWindow {
                             .child(
                                 Tag::secondary()
                                     .small()
-                                    .child(format!("{enabled_count} feeds active")),
+                                    .child(format!(
+                                "{enabled_count} feed{} active",
+                                if enabled_count == 1 { "" } else { "s" }
+                            )),
                             ),
                     )
                     .child(
@@ -1993,6 +1999,9 @@ impl SettingsWindow {
                     .children(settings.feeds.iter().enumerate().map(|(idx, feed)| {
                         let feed_id_toggle = feed.id.clone();
                         let feed_id_remove = feed.id.clone();
+                        let feed_id_confirm = feed.id.clone();
+                        let confirming_remove =
+                            self.confirm_remove_feed.as_deref() == Some(feed.id.as_str());
                         let feed_name_remove = feed.name.clone();
                         let host = feed
                             .url
@@ -2058,13 +2067,26 @@ impl SettingsWindow {
                                             .child(host),
                                     ),
                             )
-                            .when(feed.custom, |row| {
+                            .when(feed.custom && !confirming_remove, |row| {
                                 row.child(
                                     Button::new(("rss-feed-rm", idx))
                                         .ghost()
                                         .xsmall()
                                         .label("Remove")
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_remove_feed = Some(feed_id_confirm.clone());
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(feed.custom && confirming_remove, |row| {
+                                row.child(
+                                    Button::new(("rss-feed-rm-yes", idx))
+                                        .danger()
+                                        .xsmall()
+                                        .label("Confirm remove")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_remove_feed = None;
                                             let feed_id = feed_id_remove.clone();
                                             let feed_name = feed_name_remove.clone();
                                             let app = this.backend.app.clone();
@@ -2098,6 +2120,16 @@ impl SettingsWindow {
                                                 });
                                             })
                                             .detach();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("rss-feed-rm-no", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_remove_feed = None;
+                                            cx.notify();
                                         })),
                                 )
                             })

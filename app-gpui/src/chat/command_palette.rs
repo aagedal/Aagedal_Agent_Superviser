@@ -314,7 +314,7 @@ impl ChatWindow {
             922,
         );
         push_action(
-            if self.show_info_panel { "Hide Workspace Inspector" } else { "Show Workspace Inspector" },
+            if self.show_info_panel { "Hide Workspace Dock" } else { "Show Workspace Dock" },
             Some("Toggle workspace status, Git, tasks & context inspector"),
             Some("⌘I"),
             IconName::PanelRight,
@@ -838,7 +838,7 @@ impl ChatWindow {
         push_action(
             "Open Learn",
             Some("Interactive concept map & shell command explainer"),
-            Some("⌘⇧L"),
+            Some("⌘⌥L"),
             IconName::BookOpen,
             "learn docs concepts explain",
             PaletteAction::OpenLearn,

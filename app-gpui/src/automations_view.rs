@@ -880,7 +880,7 @@ impl AutomationsView {
                                     .child(if is_edit {
                                         "Edit Automation"
                                     } else {
-                                        "New Automation"
+                                        "New automation"
                                     }),
                             ),
                     )
@@ -2132,7 +2132,7 @@ impl AutomationsView {
                                     Button::new("auto-empty-create")
                                         .primary()
                                         .icon(IconName::Plus)
-                                        .label("New Automation")
+                                        .label("New automation")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_new_editor(None, window, cx);
                                         })),
@@ -2722,6 +2722,7 @@ impl Render for AutomationsView {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::Close)
+                                                .tooltip("Dismiss")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.notice = None;
                                                     cx.notify();

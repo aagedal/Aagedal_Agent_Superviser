@@ -2369,6 +2369,11 @@ impl ChatWindow {
                             .children(self.terminal_tabs.iter().map(|tab| {
                                 let tid = tab.id;
                                 let selected = active_id == Some(tid);
+                                let close_tip = if tab.running {
+                                    "Close tab and stop its process"
+                                } else {
+                                    "Close tab"
+                                };
                                 let status_dot_color = match tab.program_status.as_ref().map(|s| s.state) {
                                     Some(ProgramStatusState::Blocked) => p.warn,
                                     Some(ProgramStatusState::Error) => p.bad,
@@ -2448,6 +2453,7 @@ impl ChatWindow {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Close)
+                                            .tooltip(close_tip)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.close_terminal_tab(tid, cx);
@@ -2642,7 +2648,7 @@ impl ChatWindow {
                                 .xsmall()
                                 .disabled(search_matches.is_empty())
                                 .label("↑")
-                                .tooltip("Previous match (Shift+Enter)")
+                                .tooltip("Previous match (⇧↵)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_terminal_search(-1, cx);
                                 })),
@@ -2653,7 +2659,7 @@ impl ChatWindow {
                                 .xsmall()
                                 .disabled(search_matches.is_empty())
                                 .label("↓")
-                                .tooltip("Next match (Enter)")
+                                .tooltip("Next match (↵)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_terminal_search(1, cx);
                                 })),
@@ -3430,6 +3436,11 @@ impl ChatWindow {
                                         |(ai, app)| {
                                             let open_slug = app.slug.clone();
                                             let del_slug = app.slug.clone();
+                                            let arm_slug = app.slug.clone();
+                                            let confirming_delete = self
+                                                .confirm_delete_project_app
+                                                .as_deref()
+                                                == Some(app.slug.as_str());
                                             h_flex()
                                                 .id(("preview-ws-app", ai))
                                                 .w_full()
@@ -3505,21 +3516,55 @@ impl ChatWindow {
                                                                 }),
                                                         ),
                                                 )
-                                                .child(
-                                                    Button::new(("preview-ws-app-del", ai))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::Trash)
-                                                        .tooltip("Delete workspace app")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.delete_project_app_ui(
-                                                                    del_slug.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
+                                                .when(!confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("preview-ws-app-del", ai))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Trash)
+                                                            .tooltip("Delete workspace app")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.confirm_delete_project_app =
+                                                                        Some(arm_slug.clone());
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("preview-ws-app-del-yes", ai))
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("Delete")
+                                                            .tooltip("Permanently delete this app's folder and saved state")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.confirm_delete_project_app = None;
+                                                                    this.delete_project_app_ui(
+                                                                        del_slug.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("preview-ws-app-del-no", ai))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.confirm_delete_project_app = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
                                         },
                                     )),
                             )
