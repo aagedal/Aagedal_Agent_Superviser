@@ -408,7 +408,7 @@ pub struct ResolvedCloudModel {
     pub raw_model_id: String,
     /// Effective concrete reasoning level that will be used.
     pub effective_reasoning: ReasoningLevel,
-    /// Whether the user explicitly chose a reasoning level (vs using the model's default).
+    /// True when the model's recommended default level is used (the user didn't pick one).
     pub reasoning_is_default: bool,
     /// Model's recommended default reasoning level.
     pub default_reasoning: ReasoningLevel,
@@ -776,7 +776,9 @@ pub fn recommended_default_reasoning(
     }
 
     let id = family_id.to_ascii_lowercase();
-    let preferred = if id.contains("haiku") || id.contains("flash") || id.contains("mini") || id.contains("nano") {
+    // "mini" must be a whole token: as a substring it also matches `gemini` and `minimax`.
+    let has_token = |t: &str| id.split(['-', '_', '.', ' ']).any(|x| x == t);
+    let preferred = if id.contains("haiku") || id.contains("flash") || has_token("mini") || id.contains("nano") {
         ReasoningLevel::Low
     } else if id.contains("sonnet") || id == "gpt" || id.contains("kimi") || id.contains("minimax") {
         ReasoningLevel::Medium
@@ -1345,6 +1347,17 @@ mod tests {
         assert_eq!(res_low.raw_model_id, "gemini-4-neon-low");
         assert_eq!(res_low.effective_reasoning, ReasoningLevel::Low);
         assert!(!res_low.reasoning_is_default);
+    }
+
+    #[test]
+    fn mini_default_matches_whole_token_only() {
+        let supported = vec![ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High];
+        let default = |id| recommended_default_reasoning(id, &supported, None);
+        assert_eq!(default("gemini-pro"), ReasoningLevel::High);
+        assert_eq!(default("minimax"), ReasoningLevel::Medium);
+        assert_eq!(default("o4-mini"), ReasoningLevel::Low);
+        assert_eq!(default("gpt-mini"), ReasoningLevel::Low);
+        assert_eq!(default("gemini-flash"), ReasoningLevel::Low);
     }
 
     #[test]

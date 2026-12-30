@@ -60,7 +60,7 @@ macOS (Apple Silicon) is the primary, signed release target. Windows and Linux s
 
 ## Develop
 
-Needs Rust 1.90+.
+Needs Rust 1.100+ (CI pins 1.100.1 via `RUST_TOOLCHAIN` in `.github/workflows/ci.yml`; locked dependencies alone already require 1.98).
 
 - Bundling the app downloads the llama.cpp release pinned in `app-gpui/sidecars.json` (checksum-verified) into `app-gpui/binaries/llama.cpp/` via `scripts/fetch-llama-cpp.sh`; see `app-gpui/NOTICE.md`.
 - `SUPERVISER_LLAMA_SERVER=/path/to/llama-server` overrides the bundled `llama-server`.

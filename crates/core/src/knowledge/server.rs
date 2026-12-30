@@ -714,7 +714,9 @@ impl KiwixClient {
     /// Lists all books currently served by `kiwix-serve` via `/catalog/v2/entries`.
     pub async fn books(&self) -> anyhow::Result<Vec<RemoteLibrary>> {
         const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
-        let url = format!("{}/catalog/v2/entries", self.base_url);
+        // libkiwix returns only 10 entries when `count` is omitted. A large positive count works on
+        // every version (negative means "all" only in newer ones); the byte cap still applies.
+        let url = format!("{}/catalog/v2/entries?count=100000", self.base_url);
         let resp = self
             .client
             .get(&url)

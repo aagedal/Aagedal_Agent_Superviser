@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Timelike};
+use chrono::{Datelike, Local, MappedLocalTime, NaiveDateTime, TimeZone, Timelike};
 use entropy::{ApprovalPolicy, OutputCallback, ToolProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -98,25 +98,40 @@ fn safe_local_from_unix(ts: u64) -> Option<chrono::DateTime<Local>> {
     Local.timestamp_opt(secs, 0).single()
 }
 
+/// Every instant `naive` maps to in the local timezone, in chronological order: none in a DST
+/// spring-forward gap, two in a fall-back fold.
+///
+/// `MappedLocalTime::earliest()`/`latest()` can't be used for this: chrono's Unix backend orders
+/// a fold by UTC offset (standard time first), which is the *later* instant, while its Windows
+/// backend puts the earlier instant first.
+fn local_instants(naive: NaiveDateTime) -> Vec<i64> {
+    match Local.from_local_datetime(&naive) {
+        MappedLocalTime::Single(dt) => vec![dt.timestamp()],
+        MappedLocalTime::Ambiguous(a, b) => {
+            let (a, b) = (a.timestamp(), b.timestamp());
+            vec![a.min(b), a.max(b)]
+        }
+        MappedLocalTime::None => Vec::new(),
+    }
+}
+
 /// Resolves `naive` in the local timezone to the first Unix timestamp strictly greater than
-/// `after_unix`, handling DST fall-back ambiguous hours by checking `.latest()` when `.earliest()`
-/// has already passed.
+/// `after_unix`, so in a DST fall-back fold the second occurrence is used once the first passed.
 fn local_timestamp_after(naive: NaiveDateTime, after_unix: u64) -> Option<u64> {
     let after = i64::try_from(after_unix).ok()?;
-    let mapped = Local.from_local_datetime(&naive);
-    if let Some(dt) = mapped.earliest() {
-        let ts = dt.timestamp();
-        if ts > after {
-            return u64::try_from(ts).ok();
-        }
-    }
-    if let Some(dt) = mapped.latest() {
-        let ts = dt.timestamp();
-        if ts > after {
-            return u64::try_from(ts).ok();
-        }
-    }
-    None
+    let ts = local_instants(naive).into_iter().find(|&ts| ts > after)?;
+    u64::try_from(ts).ok()
+}
+
+/// Resolves `naive` to its *first* local occurrence if that is strictly after `after_unix`.
+///
+/// Daily and Weekly schedules fire once per matching local day, so on a DST fall-back day the
+/// repeated wall-clock time must not also resolve to its second occurrence: `claim_due`
+/// reschedules right after a run, and `local_timestamp_after` would then fire the same day's run
+/// again an hour later. Cron keeps that behaviour because it walks every naive minute.
+fn local_first_occurrence_after(naive: NaiveDateTime, after_unix: u64) -> Option<u64> {
+    let ts = u64::try_from(*local_instants(naive).first()?).ok()?;
+    (ts > after_unix).then_some(ts)
 }
 
 impl AutomationSchedule {
@@ -197,7 +212,7 @@ impl AutomationSchedule {
                 let mut date = base.date_naive();
                 for _ in 0..4 {
                     if let Some(naive) = date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0)
-                        && let Some(ts) = local_timestamp_after(naive, after_unix)
+                        && let Some(ts) = local_first_occurrence_after(naive, after_unix)
                     {
                         return Some(ts);
                     }
@@ -220,7 +235,7 @@ impl AutomationSchedule {
                     if weekdays.contains(&dow)
                         && let Some(naive) =
                             date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0)
-                        && let Some(ts) = local_timestamp_after(naive, after_unix)
+                        && let Some(ts) = local_first_occurrence_after(naive, after_unix)
                     {
                         return Some(ts);
                     }
@@ -3015,6 +3030,37 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Adapts to the machine's time zone: under one with DST (e.g. `TZ=America/New_York` or
+    /// `TZ=Europe/Oslo`) it covers the fall-back day where 01:30 / 02:30 occur twice; under UTC
+    /// it only checks the once-per-day invariant.
+    #[test]
+    fn daily_schedule_fires_once_at_first_occurrence_on_dst_fall_back() {
+        let start = 1_767_225_600; // 2026-01-01T00:00:00Z
+        for (hour, minute) in [(1, 30), (2, 30)] {
+            let daily = AutomationSchedule::Daily { hour, minute };
+            let mut prev = start;
+            let mut prev_date = None;
+            for _ in 0..400 {
+                let next = daily.next_run_after(prev).unwrap();
+                let local = safe_local_from_unix(next).unwrap();
+                let date = local.date_naive();
+                assert!(
+                    prev_date.is_none_or(|d| date > d),
+                    "Daily {hour:02}:{minute:02} fired twice on {date}"
+                );
+                let instants = local_instants(local.naive_local());
+                if let [first, second] = instants[..] {
+                    assert_eq!(next as i64, first, "Daily {hour:02}:{minute:02} on {date} skipped the first occurrence");
+                    let naive = local.naive_local();
+                    assert_eq!(local_timestamp_after(naive, next - 1), Some(next));
+                    assert_eq!(local_timestamp_after(naive, next), Some(second as u64));
+                }
+                prev_date = Some(date);
+                prev = next;
+            }
+        }
     }
 
     #[test]

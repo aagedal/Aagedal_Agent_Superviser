@@ -175,8 +175,7 @@ pub struct CompanionDraft {
     pub size: u64,
 }
 
-/// Searches the main model's directory (and its immediate parent if the model lives in a
-/// subfolder like `Q4_K_M/` or `Mainline_Support/`) for a companion MTP / DSpark / DFlash /
+/// Which sibling files in a model's directory may be attached to it as companions.
 enum CompanionScope {
     /// Dedicated per-model directory (e.g. app-managed `models/<repo>/`, HF snapshot, LM Studio repo).
     DedicatedDir,

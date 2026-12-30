@@ -708,11 +708,17 @@ where
         }
 
         // Send 200 Connection Established and tunnel encrypted TLS bytes untouched (zero MITM).
+        // Bytes a client pipelined right after the CONNECT head (e.g. an optimistic TLS
+        // ClientHello) already sit in `reader`'s buffer and `into_inner()` would drop them.
+        let buffered = reader.buffer().to_vec();
         let mut client = reader.into_inner();
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: Agent-Superviser-Egress\r\n\r\n")
             .await?;
         client.flush().await?;
+        if !buffered.is_empty() {
+            upstream.write_all(&buffered).await?;
+        }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         return Ok(());
     }
@@ -1027,6 +1033,50 @@ mod tests {
         assert!(!logged[0].allowed);
         assert_eq!(logged[0].host, "statsig.anthropic.com");
         assert!(logged[1].allowed);
+
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_forwards_bytes_pipelined_with_the_request() {
+        let Ok(echo_listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+        let mut policy = EgressPolicy::build(&["claude"], &["127.0.0.1".into()], EgressMode::StrictAllowlist, false);
+        policy.allowed_ports.push(echo_port);
+        policy.allow_private_ips = true;
+        let server = EgressServer::start(policy, None).await.unwrap();
+        let Ok(mut client) = TcpStream::connect(server.addr).await else {
+            server.stop();
+            return;
+        };
+
+        // CONNECT head and the first tunnel bytes in a single write, without waiting for the 200.
+        let req = format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\nearly-bytes");
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(client);
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).await.unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+        let mut echoed = [0u8; 11];
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut echoed))
+            .await
+            .expect("pipelined bytes were not forwarded upstream")
+            .unwrap();
+        assert_eq!(&echoed, b"early-bytes");
 
         server.stop();
     }

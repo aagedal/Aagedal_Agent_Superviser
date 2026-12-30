@@ -704,7 +704,8 @@ impl LoadedSpeechModel {
                 .finish(self.model.as_mut())
                 .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
             on_progress(1.0);
-            let segments = convert_segments(&result, speaker);
+            // Models without timestamps get one segment spanning the whole buffer, not 0.0–0.0 s.
+            let segments = convert_segments_with_fallback(&result, speaker, total_len as f32 / 16_000.0);
             let text = clean_transcript_text(&result.text);
             return Ok((text, segments, vad_label));
         }
@@ -723,7 +724,9 @@ impl LoadedSpeechModel {
                 .transcribe(samples_16k, &opts)
                 .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
             on_progress(1.0);
-            let segments = convert_segments(&result, speaker);
+            // Same fallback as the multi-window path below: span the buffer, not 0.0–0.0 s.
+            let segments =
+                convert_segments_with_fallback(&result, speaker, samples_16k.len() as f32 / 16_000.0);
             let text = clean_transcript_text(&result.text);
             return Ok((text, segments, "disabled".to_string()));
         }
