@@ -99,6 +99,7 @@ mod queue_reorder;
 mod session;
 mod side_chat;
 mod sidebar_list;
+mod skill_expand;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
@@ -512,6 +513,8 @@ pub struct ChatWindow {
     repo_prs_gen: u64,
     hash_pr_selected: usize,
     hash_pr_dismissed_token: Option<String>,
+    /// `:skill` text-expander picker state.
+    colon_skill: skill_expand::ColonSkillState,
     hash_pr_scroll: ScrollHandle,
     known_pr_mentions: HashMap<u64, git::PrListItem>,
     known_pr_mentions_project: Option<String>,
@@ -1299,6 +1302,9 @@ impl ChatWindow {
                             return;
                         }
                     }
+                    if this.accept_colon_skill(window, cx) {
+                        return;
+                    }
                     this.send_current(window, cx);
                 }
                 InputEvent::Change => {
@@ -1335,6 +1341,7 @@ impl ChatWindow {
                     } else {
                         this.hash_pr_dismissed_token = None;
                     }
+                    this.colon_skill_on_change(&raw_val);
                     if this.composer.read(cx).value().is_empty() {
                         this.empty_chat_entered_at = Instant::now();
                         this.empty_hint_phase = 0;
@@ -1898,6 +1905,7 @@ impl ChatWindow {
             repo_prs_gen: 0,
             hash_pr_selected: 0,
             hash_pr_dismissed_token: None,
+            colon_skill: Default::default(),
             hash_pr_scroll: ScrollHandle::new(),
             known_pr_mentions: HashMap::new(),
             known_pr_mentions_project: None,
@@ -5076,6 +5084,9 @@ impl ChatWindow {
             .active_hash_query(cx)
             .and_then(|(start, tok)| self.render_hash_pr_menu(start, &tok, p, cx))
         {
+            dock = dock.child(menu);
+        }
+        if let Some(menu) = self.render_colon_skill_menu(p, cx) {
             dock = dock.child(menu);
         }
         if let Some(strip) = self.render_enhance_controls_strip(p, cx) {

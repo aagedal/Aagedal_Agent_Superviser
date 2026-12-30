@@ -2445,6 +2445,11 @@ impl ChatWindow {
             }
         }
 
+        // 1b-quater. `:skill` text-expander picker while composer is focused.
+        if composer_focused && self.handle_colon_skill_key(key, mods, window, cx) {
+            return true;
+        }
+
         // 1b-ter. Prompt Stash drawer navigation (runs before prompt history cycling so ↑/↓/Enter
         // navigate and restore stashed prompts even on non-empty threads).
         let allow_stash_nav =
@@ -2914,6 +2919,9 @@ impl ChatWindow {
             if let Some((_, token)) = self.active_hash_query(cx) {
                 self.hash_pr_dismissed_token = Some(token);
                 cx.notify();
+                return;
+            }
+            if self.dismiss_colon_skill(cx) {
                 return;
             }
         }
