@@ -442,8 +442,10 @@ impl ChatWindow {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .tooltip("Close (Esc)")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_custom_enhance_editor = false;
+                                this.focus_composer(window, cx);
                                 cx.notify();
                             })),
                     ),

@@ -2674,6 +2674,7 @@ impl ChatWindow {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
+                                    .tooltip("Dismiss")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.desk_git_warning_dismissed = true;
                                         cx.notify();
@@ -2915,6 +2916,7 @@ impl ChatWindow {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
+                                .tooltip("Close details")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.pause_desk_audio();
                                     this.show_desk_drawer = false;
@@ -4395,6 +4397,7 @@ impl ChatWindow {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
+                    .tooltip("Close Desk (⌘⇧J)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.pause_desk_audio();
                         this.show_desk_drawer = false;
@@ -4540,6 +4543,7 @@ impl ChatWindow {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Close)
+                                    .tooltip("Clear search")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.desk_doc_search_input
                                             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -6174,6 +6178,7 @@ impl ChatWindow {
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Close)
+                                .tooltip("Clear search")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.desk_transcript_search_input
                                         .update(cx, |s, cx| s.set_value("", window, cx));

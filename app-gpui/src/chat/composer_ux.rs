@@ -754,10 +754,12 @@ impl ChatWindow {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .tooltip("Close (Esc)")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if matches!(this.active_modal, Some(ActiveModal::StashDrawer)) {
                                     this.active_modal = None;
                                 }
+                                this.focus_composer(window, cx);
                                 cx.notify();
                             })),
                     ),

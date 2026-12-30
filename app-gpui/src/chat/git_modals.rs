@@ -4606,6 +4606,7 @@ impl ChatWindow {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Close)
+                                        .tooltip("Close (Esc)")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.close_new_project_modal(window, cx);
                                         })),

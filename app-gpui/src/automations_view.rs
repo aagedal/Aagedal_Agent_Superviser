@@ -2722,6 +2722,7 @@ impl Render for AutomationsView {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::Close)
+                                                .tooltip("Dismiss")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.notice = None;
                                                     cx.notify();

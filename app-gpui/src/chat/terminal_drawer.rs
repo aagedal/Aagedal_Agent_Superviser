@@ -2369,6 +2369,11 @@ impl ChatWindow {
                             .children(self.terminal_tabs.iter().map(|tab| {
                                 let tid = tab.id;
                                 let selected = active_id == Some(tid);
+                                let close_tip = if tab.running {
+                                    "Close tab and stop its process"
+                                } else {
+                                    "Close tab"
+                                };
                                 let status_dot_color = match tab.program_status.as_ref().map(|s| s.state) {
                                     Some(ProgramStatusState::Blocked) => p.warn,
                                     Some(ProgramStatusState::Error) => p.bad,
@@ -2448,6 +2453,7 @@ impl ChatWindow {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Close)
+                                            .tooltip(close_tip)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.close_terminal_tab(tid, cx);
@@ -2642,7 +2648,7 @@ impl ChatWindow {
                                 .xsmall()
                                 .disabled(search_matches.is_empty())
                                 .label("↑")
-                                .tooltip("Previous match (Shift+Enter)")
+                                .tooltip("Previous match (⇧↵)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_terminal_search(-1, cx);
                                 })),
@@ -2653,7 +2659,7 @@ impl ChatWindow {
                                 .xsmall()
                                 .disabled(search_matches.is_empty())
                                 .label("↓")
-                                .tooltip("Next match (Enter)")
+                                .tooltip("Next match (↵)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_terminal_search(1, cx);
                                 })),
