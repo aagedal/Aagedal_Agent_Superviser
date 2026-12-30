@@ -1137,6 +1137,8 @@ pub fn estimate_prompt_context_breakdown(
         resource_meter,
         tasks_enabled: extra_tools_active && effective_toolset.tasks,
         ask_user: false,
+        guardian_endpoint: None,
+        persistent: false,
         max_steps: MAX_STEPS,
     };
     let tool_defs = turn_cfg.tool_definitions();
@@ -5264,6 +5266,10 @@ async fn run_project_turn(
         resource_meter: entropy_cfg.resource_meter_enabled(),
         tasks_enabled: extra_tools_active && effective_toolset.tasks,
         ask_user: false,
+        // Entropy 0.21's AI Guardian approval reviewer and persistent (build/test-verified) mode
+        // aren't exposed in Superviser yet; approvals keep going to the user as before.
+        guardian_endpoint: None,
+        persistent: false,
         max_steps: MAX_STEPS,
     };
     let turn_start_len = chat.messages.len();

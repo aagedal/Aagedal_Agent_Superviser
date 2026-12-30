@@ -2229,8 +2229,8 @@ checksum = "877362cb7b70d1c617f0cd3c67708bd58d894a86af5104018e2c10ebaee3c02f"
 
 [[package]]
 name = "entropy"
-version = "0.20.1"
-source = "git+https://github.com/aagedal/entropy?tag=v0.20.1#6b46192173d082b820a0a6c4539e358abf02a42d"
+version = "0.21.0"
+source = "git+https://github.com/aagedal/entropy?tag=v0.21.0#f39ac067b0757fcbc2d1fd421bb35d0a02a63169"
 dependencies = [
  "aho-corasick",
  "anyhow",
