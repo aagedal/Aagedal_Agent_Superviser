@@ -69,6 +69,7 @@ pub(super) const SEARCH_ITEMS: &[SearchItem] = &[
     item("Shrink large images", "resize screenshots image size downscale", T::General, R::None, S::ChatOnly),
     item("Turn notifications", "notifications notify desktop alert approval question failed finished done only when a thread needs you", T::General, R::None, S::ChatOnly),
     item("Pull request alerts", "notifications notify pr ci github merge", T::General, R::None, S::ChatOnly),
+    item("Delete old tool-call output", "storage disk space cleanup clean up free space shrink chats sessions transcripts tool output", T::General, R::None, S::ChatOnly),
     item("Open at login", "startup launch boot autostart login menu bar", T::General, R::None, S::AutostartOnly),
     item("Setup guide", "onboarding getting started wizard first run help", T::General, R::None, S::Always),
     // Models

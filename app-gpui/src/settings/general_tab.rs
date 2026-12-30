@@ -11,7 +11,7 @@ use super::*;
 use crate::theme::{ColorScheme, ThemeConfig, ThemePreset};
 
 impl SettingsWindow {
-    pub(super) fn render_general_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_general_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let is_chat_mode = self.backend.app.mode() == AppMode::Chat;
@@ -99,6 +99,7 @@ impl SettingsWindow {
                     p,
                 ))
             })
+            .when(is_chat_mode, |col| col.child(self.render_storage_section(p, cx)))
             .when(autostart::is_supported(), |col| {
                 col.child(kit::section(
                     "Startup",

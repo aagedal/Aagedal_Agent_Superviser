@@ -106,6 +106,7 @@ mod skill_expand;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
+mod thread_group_style;
 mod turn_stats;
 mod types;
 mod ux_enhancements;
@@ -377,6 +378,8 @@ pub struct ChatWindow {
     pending_quotes: Vec<side_chat::AssistantQuote>,
     pending_voice_drafts: Vec<ux_enhancements::VoiceDraft>,
     thread_groups: Vec<ux_enhancements::ThreadGroup>,
+    /// Group whose "Icon and colour" picker is open.
+    thread_group_style_editing: Option<String>,
     show_new_group_input: bool,
     new_group_input: Entity<InputState>,
     _new_group_input_sub: Subscription,
@@ -1785,6 +1788,7 @@ impl ChatWindow {
             pending_quotes: Vec::new(),
             pending_voice_drafts: Vec::new(),
             thread_groups,
+            thread_group_style_editing: None,
             show_new_group_input: false,
             new_group_input,
             _new_group_input_sub: new_group_input_sub,
@@ -8051,6 +8055,11 @@ impl Drop for RenderPerfGuard {
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut _perf_guard = RenderPerfGuard::start(self.blocks.len(), self.busy);
+        // The open chat is never rewritten by "Delete old tool-call output".
+        superviser_backend::tool_output_retention::note_open_chat(
+            cx.entity_id().as_u64(),
+            self.active_session.as_deref(),
+        );
         if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
             self.sync_scroll_state();
         }

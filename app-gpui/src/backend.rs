@@ -58,6 +58,11 @@ impl Backend {
                 superviser_backend::AutomationManager::start_scheduler(app.clone()).abort_handle(),
             )
         };
+        // Opt-in "Delete old tool-call output": checks after startup, then runs about daily.
+        {
+            let _enter = tokio.enter();
+            app.start_tool_output_retention();
+        }
 
         // Scan other apps' model caches off the startup path, then honor Server Mode's
         // optional startup auto-load policy once installed + discovered models are known.
