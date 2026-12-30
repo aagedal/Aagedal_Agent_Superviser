@@ -13,6 +13,10 @@ use super::*;
 pub(super) struct StorageState {
     /// Bytes stored chats and sub-agent steps take, once measured.
     chat_bytes: Option<u64>,
+    /// What cleanup has done so far, read with the size (not on every render).
+    status: superviser_backend::tool_output_retention::CleanupStatus,
+    /// A measurement finished (or failed) since the window opened or the last cleanup.
+    measured: bool,
     measuring: bool,
     cleaning: bool,
     /// Result of the last "Clean up now", shown under the row.
@@ -24,7 +28,9 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// "Freed 12 MB from 3 chats." style summary of a cleanup report.
-pub(super) fn cleanup_summary(report: &superviser_backend::tool_output_retention::CleanupReport) -> String {
+pub(super) fn cleanup_summary(
+    report: &superviser_backend::tool_output_retention::CleanupReport,
+) -> String {
     let mut msg = if report.chats_trimmed > 0 {
         format!(
             "Freed {} from {}.",
@@ -35,10 +41,16 @@ pub(super) fn cleanup_summary(report: &superviser_backend::tool_output_retention
         "Nothing old enough to clean up.".to_string()
     };
     if report.skipped_busy > 0 {
-        msg.push_str(&format!(" Skipped {} in use.", plural(report.skipped_busy, "chat", "chats")));
+        msg.push_str(&format!(
+            " Skipped {} in use.",
+            plural(report.skipped_busy, "chat", "chats")
+        ));
     }
     if !report.errors.is_empty() {
-        msg.push_str(&format!(" {} could not be read.", plural(report.errors.len(), "file", "files")));
+        msg.push_str(&format!(
+            " {} could not be read.",
+            plural(report.errors.len(), "file", "files")
+        ));
     }
     msg
 }
@@ -51,12 +63,19 @@ impl SettingsWindow {
         }
         self.storage.measuring = true;
         let app = self.backend.app.clone();
-        let task = self.backend.tokio.spawn_blocking(move || app.chat_storage_bytes());
+        let task = self
+            .backend
+            .tokio
+            .spawn_blocking(move || (app.chat_storage_bytes(), app.tool_output_cleanup_status()));
         cx.spawn(async move |this, cx| {
-            let bytes = task.await.ok();
+            let measured = task.await.ok();
             let _ = this.update(cx, |this, cx| {
                 this.storage.measuring = false;
-                this.storage.chat_bytes = bytes;
+                this.storage.measured = true;
+                if let Some((bytes, status)) = measured {
+                    this.storage.chat_bytes = Some(bytes);
+                    this.storage.status = status;
+                }
                 cx.notify();
             });
         })
@@ -71,7 +90,10 @@ impl SettingsWindow {
         self.storage.notice = None;
         cx.notify();
         let app = self.backend.app.clone();
-        let task = self.backend.tokio.spawn_blocking(move || app.clean_old_tool_output_now());
+        let task = self
+            .backend
+            .tokio
+            .spawn_blocking(move || app.clean_old_tool_output_now());
         cx.spawn(async move |this, cx| {
             let report = task.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
@@ -80,7 +102,7 @@ impl SettingsWindow {
                     Some(r) => cleanup_summary(&r),
                     None => "A cleanup is already running. Try again in a moment.".to_string(),
                 });
-                this.storage.chat_bytes = None;
+                this.storage.measured = false;
                 this.refresh_chat_storage_size(cx);
                 cx.notify();
             });
@@ -93,15 +115,19 @@ impl SettingsWindow {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if self.storage.chat_bytes.is_none() && !self.storage.measuring {
+        if !self.storage.measured && !self.storage.measuring {
             self.refresh_chat_storage_size(cx);
         }
         let on = self.backend.app.delete_old_tool_output();
-        let status = self.backend.app.tool_output_cleanup_status();
+        let status = self.storage.status;
         let cleaning = self.storage.cleaning;
 
         let mut size_line = match self.storage.chat_bytes {
-            Some(bytes) => format!("Chats use {} on disk.", crate::format::format_bytes_compact(bytes)),
+            Some(bytes) => format!(
+                "Chats use {} on disk.",
+                crate::format::format_bytes_compact(bytes)
+            ),
+            None if self.storage.measured => "Couldn't measure chat storage.".to_string(),
             None => "Measuring chat storage…".to_string(),
         };
         if status.total_freed_bytes > 0 {
