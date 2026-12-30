@@ -534,6 +534,8 @@ pub struct SettingsWindow {
     safety_advanced_open: bool,
     /// Speech → "Advanced: transcription & meetings" is unfolded.
     speech_advanced_open: bool,
+    /// Knowledge catalog sections (by heading) showing every archive, not only the featured ones.
+    knowledge_expanded_sections: HashSet<&'static str>,
     save_convs_saving: bool,
     projects_selection: ProjectsSelection,
     all_projects_draft: ProjectDefaults,
@@ -1259,6 +1261,7 @@ impl SettingsWindow {
             general_more_appearance_open: false,
             safety_advanced_open: false,
             speech_advanced_open: false,
+            knowledge_expanded_sections: HashSet::new(),
             save_convs_saving: false,
             projects_selection: initial_projects_selection,
             all_projects_draft: initial_project_defaults,

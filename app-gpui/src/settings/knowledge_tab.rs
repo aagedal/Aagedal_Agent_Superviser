@@ -7,6 +7,7 @@ use superviser_core::knowledge::{
     release_tag_from_iso,
 };
 
+use super::kit;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1523,14 +1524,14 @@ impl SettingsWindow {
             // Curated Agent Guide Packs & Starter Libraries
             .child(self.render_curated_packs_section(&installed_pack_keys, cx))
             .child(self.render_curated_section(
-                "General Knowledge (Wikipedia)",
+                "General knowledge (Wikipedia)",
                 &wiki_picks,
                 &installed_keys,
                 0,
                 cx,
             ))
             .child(self.render_curated_section(
-                "Developer Docs",
+                "Developer docs",
                 &dev_picks,
                 &installed_keys,
                 100,
@@ -2260,11 +2261,13 @@ impl SettingsWindow {
             .gap_2()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Agent Guides & Skill Packs"),
+                    .px_1()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(p.muted)
+                    .child("Agent guides & skill packs"),
             )
-            .children(CURATED_GUIDE_PACKS.iter().enumerate().map(|(i, pack)| {
+            .child(kit::card(CURATED_GUIDE_PACKS.iter().enumerate().map(|(i, pack)| {
                 let installed = installed_pack_keys.contains(pack.key);
                 let dl_id = format!("pack:{}", pack.key);
                 let downloading = self.downloads.contains_key(&dl_id);
@@ -2272,14 +2275,12 @@ impl SettingsWindow {
                 let approx_bytes = pack.approx_size_mb.saturating_mul(1_000_000);
 
                 h_flex()
-                    .p_3()
+                    .w_full()
+                    .px_4()
+                    .py_3()
                     .justify_between()
                     .items_center()
                     .gap_3()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
                     .child(
                         v_flex()
                             .flex_1()
@@ -2304,7 +2305,7 @@ impl SettingsWindow {
                             )
                             .child(div().text_xs().text_color(p.muted).child(pack.tagline))
                             .child(div().text_xs().text_color(p.muted).child(format!(
-                                "Approx. {} · {} · Works across Entropy & ACP harnesses",
+                                "{} · {} · Works with the built-in agent and ACP harnesses",
                                 format_bytes(approx_bytes),
                                 pack.license
                             ))),
@@ -2313,6 +2314,7 @@ impl SettingsWindow {
                         Button::new(("kpack-cur-dl", i))
                             .small()
                             .disabled(downloading)
+                            .when(!installed && !downloading, |b| b.icon(IconName::Download))
                             .label(if downloading {
                                 "Downloading…"
                             } else if installed {
@@ -2331,7 +2333,8 @@ impl SettingsWindow {
                                 }
                             })),
                     )
-            }))
+                    .into_any_element()
+            }), p))
     }
 
     fn render_curated_section(
@@ -2345,15 +2348,29 @@ impl SettingsWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
 
-        v_flex()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(heading),
-            )
-            .children(picks.iter().enumerate().map(|(i, pick)| {
+        // Show what most people want first: recommended picks plus anything already
+        // installed or downloading. The rest wait behind "Show more".
+        let is_busy = |pick: &superviser_core::knowledge::CuratedLibrary| {
+            let key = pick.key();
+            installed_keys.contains(&key) || self.downloads.contains_key(&format!("knowledge:{key}"))
+        };
+        let featured: Vec<bool> = picks
+            .iter()
+            .map(|pick| pick.recommended || is_busy(pick))
+            .collect();
+        let featured = if featured.iter().any(|&f| f) {
+            featured
+        } else {
+            (0..picks.len()).map(|i| i < 2).collect()
+        };
+        let hidden_count = featured.iter().filter(|&&f| !f).count();
+        let expanded = self.knowledge_expanded_sections.contains(heading);
+
+        let mut rows: Vec<gpui_kit::AnyElement> = picks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| expanded || featured[*i])
+            .map(|(i, pick)| {
                 let key = pick.key();
                 let installed = installed_keys.contains(&key);
                 let dl_id = format!("knowledge:{key}");
@@ -2364,14 +2381,12 @@ impl SettingsWindow {
                 let approx_bytes = pick.approx_size_mb.saturating_mul(1_000_000);
 
                 h_flex()
-                    .p_3()
+                    .w_full()
+                    .px_4()
+                    .py_3()
                     .justify_between()
                     .items_center()
                     .gap_3()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
                     .child(
                         v_flex()
                             .flex_1()
@@ -2387,21 +2402,24 @@ impl SettingsWindow {
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .child(pick.title),
                                     )
-                                    .when(pick.recommended, |r| r.child(Tag::secondary().small().child("Recommended")))
-                                    .when(installed, |r| r.child(Tag::success().small().child("Installed"))),
+                                    .when(pick.recommended, |r| {
+                                        r.child(Tag::secondary().small().child("Recommended"))
+                                    })
+                                    .when(installed, |r| {
+                                        r.child(Tag::success().small().child("Installed"))
+                                    }),
                             )
-                            .child(div().text_xs().text_color(p.muted).child(pick.tagline))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(format!("Approx. {}", format_bytes(approx_bytes))),
-                            ),
+                            .child(div().text_xs().text_color(p.muted).child(format!(
+                                "{} · {}",
+                                pick.tagline,
+                                format_bytes(approx_bytes)
+                            ))),
                     )
                     .child(
                         Button::new(("kcur-dl", id_offset + i))
                             .small()
                             .disabled(downloading)
+                            .when(!installed && !downloading, |b| b.icon(IconName::Download))
                             .label(if downloading {
                                 "Downloading…"
                             } else if installed {
@@ -2422,7 +2440,58 @@ impl SettingsWindow {
                                 }
                             })),
                     )
-            }))
+                    .into_any_element()
+            })
+            .collect();
+
+        if hidden_count > 0 {
+            rows.push(
+                h_flex()
+                    .id(("kcur-more", id_offset))
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .rounded(px(10.0))
+                    .text_xs()
+                    .text_color(p.muted)
+                    .hover(|d| d.bg(p.hover).text_color(p.text))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.knowledge_expanded_sections.remove(heading) {
+                            this.knowledge_expanded_sections.insert(heading);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(13.0)),
+                    )
+                    .child(if expanded {
+                        "Show fewer".to_string()
+                    } else {
+                        format!("Show {hidden_count} more")
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(p.muted)
+                    .child(heading),
+            )
+            .child(kit::card(rows, p))
     }
 }
 
