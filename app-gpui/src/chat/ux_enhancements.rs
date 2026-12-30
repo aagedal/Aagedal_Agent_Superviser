@@ -33,6 +33,23 @@ pub(super) struct ThreadGroup {
     /// `(project_id, session_id)` members.
     #[serde(default)]
     pub threads: Vec<(String, String)>,
+    /// Heading icon; `None` shows the default folder.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::thread_group_style::lenient"
+    )]
+    pub icon: Option<super::thread_group_style::GroupIcon>,
+    /// Icon colour (and tint colour).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::thread_group_style::lenient"
+    )]
+    pub color: Option<crate::theme::TagColor>,
+    /// Tints the heading and rows with `color`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tint: bool,
 }
 
 pub(super) fn load_thread_groups(data_dir: &Path) -> Vec<ThreadGroup> {
@@ -711,6 +728,9 @@ impl ChatWindow {
                 pinned: true,
                 collapsed: false,
                 threads,
+                icon: None,
+                color: None,
+                tint: false,
             },
         );
         self.new_group_input
@@ -853,8 +873,11 @@ impl ChatWindow {
             .zip(self.active_session.as_ref())
             .map(|(p, s)| (p.clone(), s.clone()));
 
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
         for (gi, group) in self.thread_groups.iter().enumerate() {
+            let look = super::thread_group_style::group_look(group, p, is_dark);
             let gid_toggle = group.id.clone();
+            let gid_toggle_name = group.id.clone();
             let gid_pin = group.id.clone();
             let gid_add = group.id.clone();
             let gid_del = group.id.clone();
@@ -863,121 +886,135 @@ impl ChatWindow {
                 .is_some_and(|k| group.threads.contains(k));
             let active_key_for_add = active_key.clone();
 
-            let mut g_col = v_flex().w_full().gap_0p5();
+            let mut g_col = v_flex()
+                .w_full()
+                .gap_0p5()
+                .when_some(look.tint, |col, tint| {
+                    col.bg(tint).rounded(crate::design::radius::SM)
+                });
             let grp_row_name: SharedString = format!("sidebar-group-row-{gi}").into();
-            g_col = g_col.child(
-                h_flex()
-                    .id(("sidebar-group-hdr", gi))
-                    .group(grp_row_name.clone())
-                    .px_1p5()
-                    .py(px(3.0))
-                    .gap_1()
-                    .items_center()
-                    .justify_between()
-                    .rounded(crate::design::radius::SM)
-                    .hover(move |d| d.bg(p.hover))
-                    .child(
-                        h_flex()
-                            .id(("sidebar-group-collapse", gi))
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_thread_group_collapsed(&gid_toggle, cx);
-                            }))
-                            .child(
-                                Icon::new(if group.collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .size(px(10.5))
-                                .text_color(p.muted),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(group.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(p.muted)
-                                    .child(format!("{}", group.threads.len())),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_0p5()
-                            .items_center()
-                            .opacity(0.0)
-                            .group_hover(grp_row_name, |s| s.opacity(1.0))
-                            .when_some(active_key_for_add, |row, (pid, sid)| {
-                                row.child(
-                                    div()
-                                        .id(("sidebar-group-toggle-cur", gi))
-                                        .cursor_pointer()
-                                        .px_1()
-                                        .rounded(crate::design::radius::XS)
-                                        .text_size(px(10.0))
-                                        .text_color(if active_in_group {
-                                            p.accent
-                                        } else {
-                                            p.muted
-                                        })
-                                        .hover(move |d| d.bg(p.chip))
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(if active_in_group {
-                                                "Remove current thread from group"
-                                            } else {
-                                                "Add current thread to group"
-                                            })
-                                            .build(w, cx)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_thread_in_group(&gid_add, &pid, &sid, cx);
-                                        }))
-                                        .child(if active_in_group { "✓" } else { "+" }),
-                                )
+            let header = h_flex()
+                .id(("sidebar-group-hdr", gi))
+                .group(grp_row_name.clone())
+                .px_1p5()
+                .py(px(3.0))
+                .gap_1()
+                .items_center()
+                .justify_between()
+                .rounded(crate::design::radius::SM)
+                .hover(move |d| d.bg(p.hover))
+                .child(
+                    div()
+                        .id(("sidebar-group-chevron", gi))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_thread_group_collapsed(&gid_toggle, cx);
+                        }))
+                        .child(
+                            Icon::new(if group.collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
                             })
-                            .child(
+                            .size(px(10.5))
+                            .text_color(p.muted),
+                        ),
+                )
+                .child(self.render_thread_group_icon_picker(gi, group, p, is_dark, cx))
+                .child(
+                    h_flex()
+                        .id(("sidebar-group-collapse", gi))
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_thread_group_collapsed(&gid_toggle_name, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(group.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(p.muted)
+                                .child(format!("{}", group.threads.len())),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_0p5()
+                        .items_center()
+                        .opacity(0.0)
+                        .group_hover(grp_row_name, |s| s.opacity(1.0))
+                        .when_some(active_key_for_add, |row, (pid, sid)| {
+                            row.child(
                                 div()
-                                    .id(("sidebar-group-pin", gi))
+                                    .id(("sidebar-group-toggle-cur", gi))
                                     .cursor_pointer()
                                     .px_1()
                                     .rounded(crate::design::radius::XS)
                                     .text_size(px(10.0))
-                                    .text_color(if group.pinned { p.accent } else { p.muted })
+                                    .text_color(if active_in_group {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    })
                                     .hover(move |d| d.bg(p.chip))
-                                    .tooltip(|w, cx| Tooltip::new("Pin group").build(w, cx))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if active_in_group {
+                                            "Remove current thread from group"
+                                        } else {
+                                            "Add current thread to group"
+                                        })
+                                        .build(w, cx)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_thread_group_pin(&gid_pin, cx);
+                                        this.toggle_thread_in_group(&gid_add, &pid, &sid, cx);
                                     }))
-                                    .child(Icon::new(IconName::Pin).size(px(10.0))),
+                                    .child(if active_in_group { "✓" } else { "+" }),
                             )
-                            .child(
-                                div()
-                                    .id(("sidebar-group-del", gi))
-                                    .cursor_pointer()
-                                    .px_1()
-                                    .rounded(crate::design::radius::XS)
-                                    .text_color(p.muted)
-                                    .hover(move |d| d.bg(p.chip).text_color(p.bad))
-                                    .tooltip(|w, cx| Tooltip::new("Delete group").build(w, cx))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_thread_group(&gid_del, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Close).size(px(10.0))),
-                            ),
-                    ),
-            );
+                        })
+                        .child(
+                            div()
+                                .id(("sidebar-group-pin", gi))
+                                .cursor_pointer()
+                                .px_1()
+                                .rounded(crate::design::radius::XS)
+                                .text_size(px(10.0))
+                                .text_color(if group.pinned { p.accent } else { p.muted })
+                                .hover(move |d| d.bg(p.chip))
+                                .tooltip(|w, cx| Tooltip::new("Pin group").build(w, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_thread_group_pin(&gid_pin, cx);
+                                }))
+                                .child(Icon::new(IconName::Pin).size(px(10.0))),
+                        )
+                        .child(
+                            div()
+                                .id(("sidebar-group-del", gi))
+                                .cursor_pointer()
+                                .px_1()
+                                .rounded(crate::design::radius::XS)
+                                .text_color(p.muted)
+                                .hover(move |d| d.bg(p.chip).text_color(p.bad))
+                                .tooltip(|w, cx| Tooltip::new("Delete group").build(w, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_thread_group(&gid_del, cx);
+                                }))
+                                .child(Icon::new(IconName::Close).size(px(10.0))),
+                        ),
+                );
+            g_col = g_col.child(self.with_thread_group_menu(header, group, cx));
 
             if !group.collapsed {
                 for (ti, (pid, sid)) in group.threads.iter().enumerate() {
@@ -1065,6 +1102,9 @@ mod tests {
             pinned: true,
             collapsed: false,
             threads: vec![("p1".into(), "s1".into()), ("p2".into(), "s2".into())],
+            icon: Some(super::super::thread_group_style::GroupIcon::Bot),
+            color: Some(crate::theme::TagColor::Amber),
+            tint: true,
         }];
         save_thread_groups(&dir, &groups);
         let loaded = load_thread_groups(&dir);

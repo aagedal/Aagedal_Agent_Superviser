@@ -1027,13 +1027,34 @@ impl ChatWindow {
             )
             .children(self.queued_followups.iter().enumerate().map(|(i, item)| {
                 let preview = item.display_text.lines().next().unwrap_or(&item.display_text).to_string();
+                let drag = queue_reorder::DraggedQueuedFollowup {
+                    index: i,
+                    preview: preview.clone(),
+                };
+                let drop_accent = p.accent;
                 h_flex()
+                    .id(("queued-followup-row", i))
                     .px_2()
                     .py_1()
                     .gap_2()
                     .items_center()
                     .rounded(px(6.0))
                     .bg(p.chip)
+                    .when(count > 1, |row| {
+                        row.cursor_grab()
+                            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                            .drag_over::<queue_reorder::DraggedQueuedFollowup>(
+                                move |style, _, _, _| {
+                                    style.bg(drop_accent.opacity(0.14))
+                                },
+                            )
+                            .on_drop(cx.listener(
+                                move |this, dragged: &queue_reorder::DraggedQueuedFollowup, _, cx| {
+                                    cx.stop_propagation();
+                                    this.move_queued_followup(dragged.index, i, cx);
+                                },
+                            ))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1042,6 +1063,30 @@ impl ChatWindow {
                             .truncate()
                             .child(format!("{}. {preview}", i + 1)),
                     )
+                    .when(count > 1, |row| {
+                        row.child(
+                            Button::new(("move-up-queued-followup", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronUp)
+                                .tooltip("Move up")
+                                .disabled(i == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.move_queued_followup(i, i.saturating_sub(1), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("move-down-queued-followup", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronDown)
+                                .tooltip("Move down")
+                                .disabled(i + 1 >= count)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.move_queued_followup(i, i + 1, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(("pop-queued-followup", i))
                             .ghost()
@@ -1072,6 +1117,7 @@ impl ChatWindow {
                                     this.pending_referenced_threads = popped.referenced_threads;
                                     this.pending_pasted_texts = popped.pasted_texts;
                                     this.pending_quotes = popped.quotes;
+                                    this.pending_secrets = popped.secrets;
                                     this.active_skill = popped.active_skill;
                                     this.focus_composer(window, cx);
                                     cx.notify();

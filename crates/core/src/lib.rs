@@ -18,6 +18,7 @@ pub mod hub;
 pub mod installed;
 pub mod knowledge;
 pub(crate) mod managed;
+pub mod memory_pressure;
 pub mod mlx;
 pub mod model_families;
 pub mod moeshift;

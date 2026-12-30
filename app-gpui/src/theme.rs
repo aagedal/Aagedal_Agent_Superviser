@@ -577,6 +577,77 @@ pub fn whole_gib(bytes: u64) -> String {
     format!("{} GB", (bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64)
 }
 
+/// Colour tokens for things people tag by colour (thread groups): one readable foreground
+/// per mode (Tailwind 600, or 700 where 600 is too light, in light mode; 400 in dark) and a
+/// faint background tint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagColor {
+    Gray,
+    Red,
+    Orange,
+    Amber,
+    Green,
+    Teal,
+    Blue,
+    Violet,
+    Pink,
+}
+
+impl TagColor {
+    pub const ALL: &'static [Self] = &[
+        Self::Gray,
+        Self::Red,
+        Self::Orange,
+        Self::Amber,
+        Self::Green,
+        Self::Teal,
+        Self::Blue,
+        Self::Violet,
+        Self::Pink,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gray => "Gray",
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+            Self::Amber => "Amber",
+            Self::Green => "Green",
+            Self::Teal => "Teal",
+            Self::Blue => "Blue",
+            Self::Violet => "Violet",
+            Self::Pink => "Pink",
+        }
+    }
+
+    /// `(light, dark)` foreground RGB.
+    fn rgb_pair(self) -> (u32, u32) {
+        match self {
+            Self::Gray => (0x57534e, 0xa8a29e),
+            Self::Red => (0xdc2626, 0xf87171),
+            Self::Orange => (0xea580c, 0xfb923c),
+            Self::Amber => (0xb45309, 0xfbbf24),
+            Self::Green => (0x15803d, 0x4ade80),
+            Self::Teal => (0x0f766e, 0x2dd4bf),
+            Self::Blue => (0x2563eb, 0x60a5fa),
+            Self::Violet => (0x7c3aed, 0xa78bfa),
+            Self::Pink => (0xdb2777, 0xf472b6),
+        }
+    }
+
+    /// Icon and swatch colour.
+    pub fn fg(self, is_dark: bool) -> Hsla {
+        let (light, dark) = self.rgb_pair();
+        rgb(if is_dark { dark } else { light }).into()
+    }
+
+    /// Faint background behind tinted rows; text stays readable on it.
+    pub fn tint(self, is_dark: bool) -> Hsla {
+        self.fg(is_dark).opacity(if is_dark { 0.12 } else { 0.09 })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +694,20 @@ mod tests {
                         ratio >= 4.5,
                         "{preset:?}/{name} (is_dark={is_dark}) contrast {ratio:.2} < 4.5"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tag_colors_stay_visible_on_sidebar_surfaces() {
+        for is_dark in [false, true] {
+            let p = palette(is_dark);
+            for &color in TagColor::ALL {
+                for (name, bg) in [("bg", p.bg), ("panel", p.panel)] {
+                    // Icons need 3:1 against what they sit on (WCAG non-text contrast).
+                    let ratio = contrast_ratio(bg, color.fg(is_dark));
+                    assert!(ratio >= 3.0, "{color:?} on {name} (is_dark={is_dark}) contrast {ratio:.2} < 3");
                 }
             }
         }

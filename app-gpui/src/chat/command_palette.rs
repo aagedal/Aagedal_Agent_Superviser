@@ -27,6 +27,7 @@ pub(super) enum PaletteAction {
     CycleChatMode,
     OpenModelPicker,
     OpenReasoningPicker,
+    StepReasoning(isize),
     OpenProjectFilter,
     ToggleGitCommit,
     ToggleSkills,
@@ -52,11 +53,15 @@ pub(super) enum PaletteAction {
     PreviousTurn,
     NextTurn,
     CycleToolVisibility,
+    ToggleTurnStats,
     ToggleSideChat,
     ClearSessionDivider,
     PopOutCurrentThread,
     EnhancePromptImprove,
     EnhancePromptRephrase,
+    CopyPromptLink,
+    CopyPromptLinkWithContext,
+    CopyThreadPromptLink,
     NewThreadGroup,
     CycleThemePreset,
     ToggleSidebarDensity,
@@ -366,6 +371,24 @@ impl ChatWindow {
             885,
         );
         push_action(
+            "Lower reasoning effort",
+            Some("Step thinking depth down one level"),
+            Some("⌃⇧,"),
+            IconName::Sparkles,
+            "reasoning thinking effort decrease less faster down step",
+            PaletteAction::StepReasoning(-1),
+            884,
+        );
+        push_action(
+            "Raise reasoning effort",
+            Some("Step thinking depth up one level"),
+            Some("⌃⇧."),
+            IconName::Sparkles,
+            "reasoning thinking effort increase more deeper up step",
+            PaletteAction::StepReasoning(1),
+            883,
+        );
+        push_action(
             "Filter sidebar by project",
             Some("Open project filter popout"),
             Some("⌘⇧P"),
@@ -664,6 +687,19 @@ impl ChatWindow {
             819,
         );
         push_action(
+            if self.show_turn_stats {
+                "Hide token stats under replies"
+            } else {
+                "Show token stats under replies"
+            },
+            Some("Input and output tokens, speed and time for each finished turn"),
+            None,
+            IconName::Eye,
+            "turn stats tokens input output prompt completion cached tok/s speed footer usage",
+            PaletteAction::ToggleTurnStats,
+            818,
+        );
+        push_action(
             if self.show_side_chat {
                 "Close Side chat (/btw)"
             } else {
@@ -716,6 +752,39 @@ impl ChatWindow {
             PaletteAction::EnhancePromptRephrase,
             815,
         );
+        if !self.composer.read(cx).value().trim().is_empty() {
+            push_action(
+                "Copy prompt link",
+                Some("Copy a superviser:// link that opens your draft as a new prompt"),
+                None,
+                IconName::Link2,
+                "share url deep link superviser draft prompt copy clipboard",
+                PaletteAction::CopyPromptLink,
+                814,
+            );
+            if self.selected_project.is_some() {
+                push_action(
+                    "Copy prompt link with project and model",
+                    Some("Copy a link that opens your draft in this project with this model"),
+                    None,
+                    IconName::Link2,
+                    "share url deep link superviser draft prompt copy clipboard project model",
+                    PaletteAction::CopyPromptLinkWithContext,
+                    813,
+                );
+            }
+            if self.active_session.is_some() {
+                push_action(
+                    "Copy prompt link to this thread",
+                    Some("Copy a link that puts your draft in this thread's composer"),
+                    None,
+                    IconName::Link2,
+                    "share url deep link superviser draft prompt copy clipboard thread",
+                    PaletteAction::CopyThreadPromptLink,
+                    812,
+                );
+            }
+        }
         push_action(
             "New sidebar thread group",
             Some("Group related threads across projects in the sidebar"),
@@ -1061,6 +1130,10 @@ impl ChatWindow {
                 self.show_reasoning_popover = true;
                 cx.notify();
             }
+            PaletteAction::StepReasoning(delta) => {
+                self.step_reasoning_effort(delta, cx);
+                self.focus_composer(window, cx);
+            }
             PaletteAction::OpenProjectFilter => self.open_projects_popout(window, cx),
             PaletteAction::ToggleGitCommit => self.toggle_commit_panel(window, cx),
             PaletteAction::ToggleSkills => {
@@ -1173,6 +1246,10 @@ impl ChatWindow {
                 self.cycle_tool_visibility(cx);
                 self.focus_composer(window, cx);
             }
+            PaletteAction::ToggleTurnStats => {
+                self.toggle_turn_stats(cx);
+                self.focus_composer(window, cx);
+            }
             PaletteAction::ToggleSideChat => {
                 if self.show_side_chat {
                     self.close_side_chat(window, cx);
@@ -1186,6 +1263,15 @@ impl ChatWindow {
             }
             PaletteAction::PopOutCurrentThread => {
                 self.pop_out_current_thread(cx);
+            }
+            PaletteAction::CopyPromptLink => {
+                self.copy_prompt_link_from_draft(false, cx);
+            }
+            PaletteAction::CopyPromptLinkWithContext => {
+                self.copy_prompt_link_from_draft(true, cx);
+            }
+            PaletteAction::CopyThreadPromptLink => {
+                self.copy_thread_prompt_link_from_draft(cx);
             }
             PaletteAction::EnhancePromptImprove => {
                 self.enhance_composer_prompt(

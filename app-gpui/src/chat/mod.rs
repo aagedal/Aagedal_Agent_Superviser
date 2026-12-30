@@ -75,10 +75,13 @@ use crate::{
 };
 
 
+mod alerts;
 mod ask_user_card;
 mod command_palette;
 mod composer_ux;
 mod diff_review;
+mod doc_preview;
+mod effort_step;
 mod file_viewer;
 mod html_preview;
 mod split_pane;
@@ -93,13 +96,19 @@ mod info_panel;
 mod input;
 mod messages;
 mod minimap;
+mod path_fallback;
 mod presenter;
+mod prompt_link_ui;
+mod queue_reorder;
 mod session;
 mod side_chat;
 mod sidebar_list;
+mod skill_expand;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
+mod thread_group_style;
+mod turn_stats;
 mod types;
 mod ux_enhancements;
 mod visuals;
@@ -236,6 +245,8 @@ pub struct ChatWindow {
     acp_usage_updated_this_turn: bool,
     last_turn_metrics: Option<TurnMetrics>,
     session_metrics: TurnMetrics,
+    /// Per-turn token stats pinned to each turn's final reply block.
+    turn_stats: turn_stats::TurnStatsMap,
     chat_mode: ChatMode,
     show_desk_drawer: bool,
     desk_tab: DeskDrawerTab,
@@ -355,6 +366,7 @@ pub struct ChatWindow {
     pending_send: Option<PendingSend>,
     pending_harness_switch: Option<PendingHarnessSwitch>,
     mid_thread_model_warning: Option<MidThreadModelWarning>,
+    prompt_link: prompt_link_ui::PromptLinkState,
     pending_handoff: Option<String>,
     pending_images: Vec<AttachedImage>,
     pending_referenced_threads: Vec<ReferencedThread>,
@@ -367,6 +379,8 @@ pub struct ChatWindow {
     pending_quotes: Vec<side_chat::AssistantQuote>,
     pending_voice_drafts: Vec<ux_enhancements::VoiceDraft>,
     thread_groups: Vec<ux_enhancements::ThreadGroup>,
+    /// Group whose "Icon and colour" picker is open.
+    thread_group_style_editing: Option<String>,
     show_new_group_input: bool,
     new_group_input: Entity<InputState>,
     _new_group_input_sub: Subscription,
@@ -507,6 +521,8 @@ pub struct ChatWindow {
     repo_prs_gen: u64,
     hash_pr_selected: usize,
     hash_pr_dismissed_token: Option<String>,
+    /// `:skill` text-expander picker state.
+    colon_skill: skill_expand::ColonSkillState,
     hash_pr_scroll: ScrollHandle,
     known_pr_mentions: HashMap<u64, git::PrListItem>,
     known_pr_mentions_project: Option<String>,
@@ -617,6 +633,8 @@ pub struct ChatWindow {
     project_apps: Vec<superviser_backend::ProjectApp>,
     project_apps_gen: u64,
     html_preview_host: std::rc::Rc<std::cell::RefCell<html_preview::NativeHtmlPreview>>,
+    /// A document preview owns the shared WebView this frame (see `doc_preview.rs`).
+    doc_preview_webview_active: bool,
     // Off-thread project scripts cache (avoids disk I/O during render())
     cached_discovered_scripts: HashMap<PathBuf, Vec<superviser_core::project::ProjectScript>>,
     scripts_discover_gen: u64,
@@ -647,6 +665,8 @@ pub struct ChatWindow {
     expanded_cli_groups: HashSet<usize>,
     // Whole-turn folding, tool-call visibility mode, long-thread turn windowing, and long user-prompt folding
     tool_visibility: turn_folding::ToolCallVisibility,
+    /// Show the token stats footer under finished replies.
+    show_turn_stats: bool,
     expanded_turn_folds: HashSet<usize>,
     expanded_user_prompts: HashSet<usize>,
     visible_turn_window: Option<usize>,
@@ -1292,6 +1312,9 @@ impl ChatWindow {
                             return;
                         }
                     }
+                    if this.accept_colon_skill(window, cx) {
+                        return;
+                    }
                     this.send_current(window, cx);
                 }
                 InputEvent::Change => {
@@ -1328,6 +1351,7 @@ impl ChatWindow {
                     } else {
                         this.hash_pr_dismissed_token = None;
                     }
+                    this.colon_skill_on_change(&raw_val);
                     if this.composer.read(cx).value().is_empty() {
                         this.empty_chat_entered_at = Instant::now();
                         this.empty_hint_phase = 0;
@@ -1633,6 +1657,7 @@ impl ChatWindow {
             acp_usage_updated_this_turn: false,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
+            turn_stats: HashMap::new(),
             chat_mode: if initial_desk_mode {
                 ChatMode::Desk
             } else {
@@ -1755,6 +1780,7 @@ impl ChatWindow {
             pending_send: None,
             pending_harness_switch: None,
             mid_thread_model_warning: None,
+            prompt_link: Default::default(),
             pending_handoff: None,
             pending_images: Vec::new(),
             pending_referenced_threads: Vec::new(),
@@ -1765,6 +1791,7 @@ impl ChatWindow {
             pending_quotes: Vec::new(),
             pending_voice_drafts: Vec::new(),
             thread_groups,
+            thread_group_style_editing: None,
             show_new_group_input: false,
             new_group_input,
             _new_group_input_sub: new_group_input_sub,
@@ -1890,6 +1917,7 @@ impl ChatWindow {
             repo_prs_gen: 0,
             hash_pr_selected: 0,
             hash_pr_dismissed_token: None,
+            colon_skill: Default::default(),
             hash_pr_scroll: ScrollHandle::new(),
             known_pr_mentions: HashMap::new(),
             known_pr_mentions_project: None,
@@ -1993,6 +2021,7 @@ impl ChatWindow {
             html_preview_host: std::rc::Rc::new(std::cell::RefCell::new(
                 html_preview::NativeHtmlPreview::new(),
             )),
+            doc_preview_webview_active: false,
             cached_discovered_scripts: HashMap::new(),
             scripts_discover_gen: 0,
             session_snapshot_cache: HashMap::new(),
@@ -2015,6 +2044,7 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
+            show_turn_stats: true,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
             visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
@@ -5140,6 +5170,9 @@ impl ChatWindow {
         {
             dock = dock.child(menu);
         }
+        if let Some(menu) = self.render_colon_skill_menu(p, cx) {
+            dock = dock.child(menu);
+        }
         if let Some(strip) = self.render_enhance_controls_strip(p, cx) {
             dock = dock.child(strip);
         }
@@ -8097,6 +8130,18 @@ impl Drop for RenderPerfGuard {
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut _perf_guard = RenderPerfGuard::start(self.blocks.len(), self.busy);
+        // The open chat is never rewritten by "Delete old tool-call output".
+        superviser_backend::tool_output_retention::note_open_chat(
+            cx.entity_id().as_u64(),
+            self.active_session.as_deref(),
+        );
+        // The split pane's thread is open too (keyed apart from the main pane).
+        superviser_backend::tool_output_retention::note_open_chat(
+            cx.entity_id().as_u64() | (1 << 63),
+            self.split_thread_pane
+                .as_ref()
+                .map(|split| split.session_id.as_str()),
+        );
         if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
             self.sync_scroll_state();
         }
@@ -9006,7 +9051,10 @@ impl Render for ChatWindow {
             && self.preview_target.as_ref().is_some_and(|t| t.is_web())
             && !self.preview_show_source
             && !any_modal_over_preview;
+        self.doc_preview_webview_active =
+            self.doc_preview_webview_wanted(show_unified_right_dock, any_modal_over_preview);
         if !preview_webview_active
+            && !self.doc_preview_webview_active
             && let Ok(mut host) = self.html_preview_host.try_borrow_mut()
         {
             host.hide();
@@ -9094,20 +9142,12 @@ impl Render for ChatWindow {
             .track_focus(&self.focus_handle)
             .key_context("ChatWindow")
             .can_drop(|value, _, _| {
-                value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
-                    paths.paths().iter().any(|path| {
-                        attachments::is_supported_image_path(path)
-                            || superviser_docs::is_supported_document_file(path)
-                            || superviser_speech::is_supported_audio_file(path)
-                    })
-                })
+                value
+                    .downcast_ref::<ExternalPaths>()
+                    .is_some_and(|paths| path_fallback::accepts_external_drop(paths.paths()))
             })
             .drag_over::<ExternalPaths>(move |style, paths, _, _| {
-                if paths.paths().iter().any(|path| {
-                    attachments::is_supported_image_path(path)
-                        || superviser_docs::is_supported_document_file(path)
-                        || superviser_speech::is_supported_audio_file(path)
-                }) {
+                if path_fallback::accepts_external_drop(paths.paths()) {
                     style
                         .border_2()
                         .border_color(drop_accent)
@@ -11369,6 +11409,7 @@ impl Render for ChatWindow {
                     .when_some(self.git_panel.as_ref(), |col, panel| {
                         col.child(self.render_git_panel(panel, self.git_status.as_ref(), p, cx))
                     })
+                    .children(self.render_memory_alert(p, cx))
                     .when_some(self.git_notice.clone(), |col, notice| {
                         let copy_text = notice.text.clone();
                         let escaped = escape_markdown_literal(&notice.text);
@@ -11786,6 +11827,7 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
+                    .children(self.render_prompt_link_banner(p, cx))
                     // Non-blocking warning when the user switches models mid-thread within the same harness
                     .when_some(self.mid_thread_model_warning.clone(), |col, warn| {
                         col.child(
@@ -12743,6 +12785,9 @@ impl Render for ChatWindow {
                 }
                 ActiveModal::ImageInspector(attached) => {
                     root.child(self.render_image_lightbox(&attached, p, window, cx))
+                }
+                ActiveModal::DocumentPreview(modal) => {
+                    root.child(self.render_document_preview_modal(&modal, p, is_dark, cx))
                 }
                 ActiveModal::StashDrawer => root,
             });

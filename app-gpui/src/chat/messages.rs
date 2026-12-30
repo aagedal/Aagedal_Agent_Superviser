@@ -2317,6 +2317,30 @@ impl ChatWindow {
                                             })),
                                     )
                                 })
+                                .when(!text.trim().is_empty(), |row| {
+                                    let link_copy_id = 600_000 + block_idx;
+                                    let link_copied = self.copied_block == Some(link_copy_id);
+                                    let link_text = text.clone();
+                                    row.child(
+                                        Button::new(("copy-user-msg-link", link_copy_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if link_copied {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Link2
+                                            })
+                                            .label(if link_copied { "Copied" } else { "Copy prompt link" })
+                                            .tooltip("Copy a superviser:// link that opens this prompt as a new draft")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_prompt_link_for_message(
+                                                    &link_text,
+                                                    link_copy_id,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
                                 .when_some(cp_idx, |row, idx| {
                                     row.child(
                                         Button::new(("rewind-toggle", idx))
@@ -2769,6 +2793,7 @@ impl ChatWindow {
                             });
                         let is_latest_assistant = last_assistant_idx == Some(block_idx);
                         let can_regenerate = is_latest_assistant && !self.busy && !self.compacting;
+                        let stats_footer = self.turn_stats_footer(block_id);
                         col.child(
                             h_flex()
                                 .mt_0p5()
@@ -3127,6 +3152,20 @@ impl ChatWindow {
                                                 .child("↩ Undo"),
                                         )
                                     })
+                                })
+                                .when_some(stats_footer, |row, (label, tip)| {
+                                    row.child(
+                                        div()
+                                            .id(("turn-stats", block_id))
+                                            .ml_auto()
+                                            .pl_2()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .font_family(crate::design::font::MONO)
+                                            .text_color(p.muted.opacity(0.7))
+                                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                            .child(label),
+                                    )
                                 }),
                         )
                     })

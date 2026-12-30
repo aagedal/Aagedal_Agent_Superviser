@@ -263,6 +263,17 @@ impl EnginesState {
     }
 }
 
+/// A running harness process, as [`Engines::processes`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineProcess {
+    pub engine_id: u64,
+    pub backend: AcpBackend,
+    pub project: String,
+    pub pid: u32,
+    /// Whether a turn is in flight: stopping it ends that turn.
+    pub busy: bool,
+}
+
 /// The running ACP engines, keyed by `(backend, project_id)`.
 #[derive(Default)]
 pub struct Engines {
@@ -991,6 +1002,48 @@ impl Engines {
         for engine in to_stop {
             let _ = engine.stop();
         }
+    }
+
+    /// Running harness processes, for the low-memory alert.
+    pub fn processes(&self) -> Vec<EngineProcess> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .running
+            .values()
+            .filter_map(|e| {
+                let pid = e.pid.load(Ordering::Acquire);
+                (pid != 0 && e.alive.load(Ordering::Acquire)).then(|| EngineProcess {
+                    engine_id: e.engine_id,
+                    backend: e.backend,
+                    project: e.project.clone(),
+                    pid,
+                    busy: e.any_busy(),
+                })
+            })
+            .collect()
+    }
+
+    /// Stops one engine (and any turn it is running), by [`EngineProcess::engine_id`]. The next
+    /// message in one of its chats starts it again. Returns whether it was running.
+    pub fn stop_engine(&self, engine_id: u64) -> bool {
+        let engine = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(key) = state
+                .running
+                .iter()
+                .find(|(_, e)| e.engine_id == engine_id)
+                .map(|(k, _)| k.clone())
+            else {
+                return false;
+            };
+            let generation = state.key_gens.entry(key.clone()).or_insert(0);
+            *generation = generation.wrapping_add(1);
+            state.running.remove(&key)
+        };
+        if let Some(engine) = engine {
+            let _ = engine.stop();
+        }
+        true
     }
 
     /// Removes a dead/exited engine entry matching `engine_id` so stale entries don't linger.

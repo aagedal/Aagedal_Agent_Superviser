@@ -8,7 +8,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 calamine = "0.40"
+encoding_rs = "0.8"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 jxl-oxide = { version = "0.12", features = ["moxcms"] }

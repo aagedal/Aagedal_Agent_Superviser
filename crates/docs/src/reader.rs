@@ -21,7 +21,7 @@ use crate::types::{
 
 /// File extensions handled by `superviser-docs`.
 pub const SUPPORTED_DOCUMENT_EXTENSIONS: &[&str] = &[
-    "pdf", "docx", "pptx", "xlsx", "xls", "xlsb", "ods", "csv", "tsv",
+    "pdf", "docx", "dotx", "pptx", "potx", "ppsx", "xlsx", "xls", "xlsb", "ods", "csv", "tsv",
 ];
 
 /// Returns `true` if `path` has a supported rich-document or spreadsheet extension.
@@ -34,8 +34,10 @@ pub fn detect_document_kind(path: &Path) -> Option<DocumentKind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "pdf" => Some(DocumentKind::Pdf),
-        "docx" => Some(DocumentKind::Docx),
-        "pptx" => Some(DocumentKind::Pptx),
+        // Word templates and PowerPoint templates/slideshows share the document/presentation
+        // package layout, so they read exactly like their editable counterparts.
+        "docx" | "dotx" => Some(DocumentKind::Docx),
+        "pptx" | "potx" | "ppsx" => Some(DocumentKind::Pptx),
         "xlsx" | "xls" | "xlsb" | "ods" => Some(DocumentKind::Spreadsheet),
         "csv" | "tsv" => Some(DocumentKind::Csv),
         _ => None,
@@ -303,9 +305,9 @@ fn build_summary(path: &Path, kind: DocumentKind, units: &[DocumentUnit]) -> Doc
 // ---------------------------------------------------------------------------
 
 const MAX_PDF_IMAGE_PIXELS: u64 = 64_000_000;
-const MAX_IMAGE_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_PDF_FILE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_SPREADSHEET_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_SPREADSHEET_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ZIP_ARCHIVE_ENTRIES: usize = 10_000;
 
 fn extract_pdf_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
@@ -1064,7 +1066,7 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
 }
 
 type OoxmlImageRef = (String, Option<String>);
-type PptxSlidePlanEntry = (String, Option<String>, HashMap<String, String>);
+pub(crate) type PptxSlidePlanEntry = (String, Option<String>, HashMap<String, String>);
 
 fn parse_docx_document_xml_with_images(
     xml: &str,
@@ -1505,7 +1507,7 @@ fn extract_pptx_image(
 /// `ppt/_rels/presentation.xml.rels`) and pairs each slide with its linked speaker notes part
 /// (`ppt/slides/_rels/<slide>.rels`) and image relationships, falling back to numeric filename
 /// order only when OOXML relationship files are absent.
-fn resolve_pptx_slide_plan(
+pub(crate) fn resolve_pptx_slide_plan(
     archive: &mut zip::ZipArchive<File>,
     total_bytes: &mut usize,
 ) -> anyhow::Result<Vec<PptxSlidePlanEntry>> {
@@ -1597,14 +1599,14 @@ fn resolve_pptx_slide_plan(
     Ok(plan)
 }
 
-fn ooxml_rels_path_for(part_path: &str) -> String {
+pub(crate) fn ooxml_rels_path_for(part_path: &str) -> String {
     match part_path.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{part_path}.rels"),
     }
 }
 
-fn resolve_ooxml_target(base_part: &str, target: &str) -> String {
+pub(crate) fn resolve_ooxml_target(base_part: &str, target: &str) -> String {
     let normalized = target.replace('\\', "/");
     let combined = if let Some(abs) = normalized.strip_prefix('/') {
         abs.to_string()
@@ -1626,7 +1628,7 @@ fn resolve_ooxml_target(base_part: &str, target: &str) -> String {
     parts.join("/")
 }
 
-fn parse_ooxml_rels(xml: &str) -> Vec<(String, String, String)> {
+pub(crate) fn parse_ooxml_rels(xml: &str) -> Vec<(String, String, String)> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut out = Vec::new();
@@ -2173,7 +2175,7 @@ fn extract_xlsx_image(
     })
 }
 
-fn format_calamine_cell(cell: &Data) -> String {
+pub(crate) fn format_calamine_cell(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
         Data::String(s) => s
@@ -2295,7 +2297,7 @@ fn sanitize_md_table_cell(s: &str) -> String {
         .replace('|', "\\|")
 }
 
-fn parse_csv_records(raw: &str, delim: char) -> Vec<Vec<String>> {
+pub(crate) fn parse_csv_records(raw: &str, delim: char) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut cells = Vec::new();
     let mut cur = String::new();
@@ -2345,11 +2347,11 @@ fn parse_csv_records(raw: &str, delim: char) -> Vec<Vec<String>> {
 // Shared utilities
 // ---------------------------------------------------------------------------
 
-const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_ARCHIVE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
-const MAX_CSV_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_CSV_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-fn check_file_size_limit(path: &Path, max_bytes: u64, label: &str) -> anyhow::Result<()> {
+pub(crate) fn check_file_size_limit(path: &Path, max_bytes: u64, label: &str) -> anyhow::Result<()> {
     let meta = std::fs::metadata(path)
         .with_context(|| format!("reading metadata for {label} file {}", path.display()))?;
     if meta.len() > max_bytes {
@@ -2362,7 +2364,7 @@ fn check_file_size_limit(path: &Path, max_bytes: u64, label: &str) -> anyhow::Re
     Ok(())
 }
 
-fn open_validated_zip_archive(path: &Path, label: &str) -> anyhow::Result<zip::ZipArchive<File>> {
+pub(crate) fn open_validated_zip_archive(path: &Path, label: &str) -> anyhow::Result<zip::ZipArchive<File>> {
     let file = File::open(path)
         .with_context(|| format!("opening {label} archive {}", path.display()))?;
     let archive = zip::ZipArchive::new(file)
@@ -2392,7 +2394,7 @@ fn open_validated_zip_archive(path: &Path, label: &str) -> anyhow::Result<zip::Z
 /// Streams every entry in a ZIP archive into `std::io::sink()` while enforcing a hard cap on
 /// actual decompressed bytes, defeating ZIP bombs whose central directory headers lie about
 /// `uncompressed_size` before handing the file to a third-party parser like `calamine`.
-fn verify_zip_inflated_bytes_bounded(
+pub(crate) fn verify_zip_inflated_bytes_bounded(
     archive: &mut zip::ZipArchive<File>,
     label: &str,
     max_total_bytes: u64,
@@ -2450,7 +2452,7 @@ fn read_zip_entry_string_budgeted(
     }
 }
 
-fn append_xml_general_ref(e: &quick_xml::events::BytesRef<'_>, out: &mut String) {
+pub(crate) fn append_xml_general_ref(e: &quick_xml::events::BytesRef<'_>, out: &mut String) {
     if let Ok(Some(ch)) = e.resolve_char_ref() {
         out.push(ch);
     } else if let Some(resolved) =
@@ -2460,7 +2462,7 @@ fn append_xml_general_ref(e: &quick_xml::events::BytesRef<'_>, out: &mut String)
     }
 }
 
-fn read_zip_entry_bytes(
+pub(crate) fn read_zip_entry_bytes(
     archive: &mut zip::ZipArchive<File>,
     name: &str,
     max_bytes: u64,
@@ -2690,7 +2692,7 @@ fn extract_zip_image_at(
     })
 }
 
-fn read_zip_entry_string(
+pub(crate) fn read_zip_entry_string(
     archive: &mut zip::ZipArchive<File>,
     name: &str,
 ) -> anyhow::Result<Option<String>> {

@@ -521,6 +521,17 @@ impl MainWindow {
         });
     }
 
+    /// The chat view this window hosts, shown or not.
+    pub fn chat_view(&self) -> &Entity<ChatWindow> {
+        &self.chat
+    }
+
+    /// The chat view, when it is what the window shows (not Settings, Automations or Learn).
+    pub fn visible_chat_view(&self) -> Option<&Entity<ChatWindow>> {
+        (self.backend.app.mode() == AppMode::Chat && self.secondary_nav.is_none())
+            .then_some(&self.chat)
+    }
+
     pub fn open_automations_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.secondary_nav = Some(SecondaryNav::Automations);
         self.show_server_model_popover = false;
@@ -568,6 +579,22 @@ impl MainWindow {
             } else {
                 view.focus_composer(window, cx);
             }
+        });
+        cx.notify();
+    }
+
+    /// Shows Chat and opens a prompt link there as a draft (never sent).
+    pub fn open_prompt_link(
+        &mut self,
+        link: Result<crate::prompt_link::PromptLink, crate::prompt_link::PromptLinkError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.secondary_nav = None;
+        self.show_server_model_popover = false;
+        self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
+            view.open_prompt_link(link, window, cx);
         });
         cx.notify();
     }

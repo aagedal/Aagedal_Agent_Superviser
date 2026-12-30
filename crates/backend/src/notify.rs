@@ -7,6 +7,10 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 
+use serde::{Deserialize, Serialize};
+
+use crate::state::App;
+
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_SUBTITLE_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 300;
@@ -64,6 +68,69 @@ pub fn should_send_system_notification(
         return when_unfocused;
     }
     !viewing_same_thread && in_other_thread
+}
+
+/// What happened in a chat turn that a desktop notification can be about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TurnAlertKind {
+    /// A tool call waits for the user's approval.
+    Approval,
+    /// The agent asked the user a question.
+    Question,
+    /// The turn ended with an error.
+    Failed,
+    /// The turn finished normally.
+    Finished,
+}
+
+/// Which chat turn events raise a desktop notification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnNotifications {
+    /// The default: notifications can show command text on the lock screen, so they're opt-in.
+    #[default]
+    Off,
+    /// Approvals, questions and failures; finished turns stay quiet.
+    NeedsYou,
+    /// Also when a turn finishes.
+    AlsoFinished,
+}
+
+impl TurnNotifications {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::NeedsYou, Self::AlsoFinished];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::NeedsYou => "Only when a thread needs you",
+            Self::AlsoFinished => "Also when a turn finishes",
+        }
+    }
+
+    pub fn allows(self, kind: TurnAlertKind) -> bool {
+        match self {
+            Self::Off => false,
+            Self::NeedsYou => kind != TurnAlertKind::Finished,
+            Self::AlsoFinished => true,
+        }
+    }
+}
+
+impl App {
+    pub fn turn_notifications(&self) -> TurnNotifications {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .turn_notifications
+    }
+
+    pub fn set_turn_notifications(&self, value: TurnNotifications) -> anyhow::Result<()> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .turn_notifications = value;
+        self.save_settings()
+    }
 }
 
 /// Dispatches an OS desktop notification asynchronously on a detached thread.
@@ -164,6 +231,22 @@ mod tests {
             sanitize_notification_text("日本語テスト文字列", 4),
             "日本語テ…"
         );
+    }
+
+    #[test]
+    fn turn_notification_levels_pick_which_events_alert() {
+        use TurnAlertKind::*;
+        assert_eq!(TurnNotifications::default(), TurnNotifications::Off);
+        for kind in [Approval, Question, Failed, Finished] {
+            assert!(!TurnNotifications::Off.allows(kind));
+            assert!(TurnNotifications::AlsoFinished.allows(kind));
+        }
+        assert!(TurnNotifications::NeedsYou.allows(Approval));
+        assert!(TurnNotifications::NeedsYou.allows(Question));
+        assert!(TurnNotifications::NeedsYou.allows(Failed));
+        assert!(!TurnNotifications::NeedsYou.allows(Finished));
+        let json = serde_json::to_string(&TurnNotifications::AlsoFinished).unwrap();
+        assert_eq!(json, "\"also_finished\"");
     }
 
     #[test]

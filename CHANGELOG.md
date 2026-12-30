@@ -2,6 +2,28 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [Unreleased]
+
+### Memory, Notifications & Updates (T3 Code Nightly–inspired)
+- **Low-memory alert that names what is using RAM**: When macOS reports memory pressure, Chat shows "Your Mac is low on memory. Superviser is using X GB." with the four largest items (model servers, the judge, ACP harnesses, other sidecars and the app itself) measured by physical footprint, with **Unload** for models and **Stop** for harnesses. Dismissing hides it until pressure returns to normal and rises again; the tray lists **Unload** items while pressure lasts. The pressure level is now read with `sysctlbyname` instead of spawning `sysctl`, which may fail under pressure. `SUPERVISER_FAKE_MEMORY_PRESSURE=2|4` forces a level for testing.
+- **Turn notifications**: Settings → General → Notifications → **Turn notifications**: **Off** (default), **When needed** (approvals, questions and failures) or **Also finished**. Off by default because approval notifications show the command, including on the lock screen. Threads on screen in the focused window stay quiet, and each thread gets at most one notification per kind until you view it.
+- **Background update download**: With automatic updates on, an available update is downloaded and verified in the background (only when there is enough free disk space), then About and the tray offer **Restart to update**. The app never restarts by itself.
+
+### Chat & Composer
+- **Reorder queued follow-ups** with Move up / Move down or by dragging; images, secrets, skills and the model travel with each message. "↑ Edit" no longer drops a queued message's masked secrets.
+- **Tokens per turn**: Finished replies show a quiet footer such as `12.4k in · 3.1k cached · 812 out · 38.2 tok/s · 4.2s` (built-in harness), with details on hover; hidden in Zen and toggleable from the command palette.
+- **Step reasoning effort with one key**: `⌃⇧,` lowers and `⌃⇧.` raises the current model's effort, with a toast.
+- **Expand a skill inline with `:`**: Typing `:` at a word start opens a skill picker; accepting puts the skill's instructions into the draft as editable text. It never triggers inside code, URLs, times, quotes or shell-prompt lines.
+- **Path instead of a refused attachment**: Images over 20 MB, unsupported file types and folders go into the draft as an `@path` (or absolute path inside the project's folders) with a short explanation, or are refused with the reason when the agent couldn't read them.
+- **Prompt links**: `superviser://new?prompt=…&project=…&model=…` and `superviser://thread/<id>?prompt=…` open a prefilled draft for review. Links never send, and never change permissions, sandbox, isolation, branch, worktree, tools, MCP servers or harness; hidden characters are stripped with a warning. Create links with **Copy prompt link** in the command palette or on a sent message. Registered as a URL scheme in the macOS app bundle.
+
+### Sidebar & Storage
+- **Thread group icons and colours**: Right-click a group heading (or click its icon) for **Icon and colour…**: 16 icons, 9 colours tuned for contrast in light and dark mode, and an optional row tint.
+- **Delete old tool-call output** (Settings → General → Storage, off by default): shortens tool output, long tool inputs and reasoning in sub-agent chats after 2 days without activity, other chats after 30 days, and pre-compaction output 2 days after a compaction (commands keep their last 2,000 characters). User messages, answers, plans, failed steps, checkpoints and forked-from chats are kept; running and open chats are skipped; files are replaced atomically only if unchanged. **Clean up now** runs a pass on demand and shows how much was freed.
+
+### Desk Mode Document Previews
+- **Rendered previews of Office documents**: **Preview** in Desk → Docs and inline in the Files viewer for Word (`docx`/`dotx`), ODT, RTF, PowerPoint (`pptx`/`potx`/`ppsx`, one card per slide with speaker notes), spreadsheets (`xlsx`/`xls`/`ods`, CSV/TSV, one tab per sheet) and EPUB. Converted in pure Rust to sanitized HTML (no scripts, links or remote content; strict CSP; size-capped images) off the UI thread and cached; Linux shows a plain-text fallback. Templates and slideshows (`dotx`, `potx`, `ppsx`) now also appear in Desk Docs.
+
 ## [1.2.1] - 2026-12-30
 
 ### Entropy `v0.22.0`

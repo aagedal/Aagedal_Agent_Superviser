@@ -2445,6 +2445,11 @@ impl ChatWindow {
             }
         }
 
+        // 1b-quater. `:skill` text-expander picker while composer is focused.
+        if composer_focused && self.handle_colon_skill_key(key, mods, window, cx) {
+            return true;
+        }
+
         // 1b-ter. Prompt Stash drawer navigation (runs before prompt history cycling so ↑/↓/Enter
         // navigate and restore stashed prompts even on non-empty threads).
         let allow_stash_nav =
@@ -2704,6 +2709,22 @@ impl ChatWindow {
             }
         }
 
+        // 1d-bis. ⌃⇧, / ⌃⇧. step reasoning effort down / up without opening the popover. Shifted
+        // punctuation may arrive as either the base key or its shifted glyph, so accept both.
+        if mods.control && mods.shift && !mods.platform && !mods.alt && !self.has_blocking_modal() {
+            match key {
+                "," | "<" => {
+                    self.step_reasoning_effort(-1, cx);
+                    return true;
+                }
+                "." | ">" => {
+                    self.step_reasoning_effort(1, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools (⌘⌥T toggles thinking
         // so global ⌘⇧T stays dedicated to opening Automations), ⌘⇧↓ inspect sub-agent,
         // ⌘⇧↑ step back to parent, ⌘⇧K stop sub-agent.
@@ -2898,6 +2919,9 @@ impl ChatWindow {
             if let Some((_, token)) = self.active_hash_query(cx) {
                 self.hash_pr_dismissed_token = Some(token);
                 cx.notify();
+                return;
+            }
+            if self.dismiss_colon_skill(cx) {
                 return;
             }
         }

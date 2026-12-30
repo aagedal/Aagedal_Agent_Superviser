@@ -125,6 +125,8 @@ pub(super) enum ActiveModal {
     },
     FileViewer(FileModalTarget),
     ImageInspector(Box<AttachedImage>),
+    /// Rendered office-document preview (Desk Docs tab, file quick-view).
+    DocumentPreview(Box<super::doc_preview::DocPreviewModal>),
 }
 
 impl ActiveModal {
@@ -861,6 +863,7 @@ pub(super) struct CachedSessionSnapshot {
     pub usage: Option<UsageTelemetry>,
     pub last_turn_metrics: Option<TurnMetrics>,
     pub session_metrics: TurnMetrics,
+    pub turn_stats: super::turn_stats::TurnStatsMap,
     pub subagents: Vec<SubagentRecord>,
     pub checkpoints: HashSet<usize>,
     pub can_redo: bool,
@@ -905,6 +908,7 @@ mod session_cache_tests {
             usage: None,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
+            turn_stats: HashMap::new(),
             subagents: Vec::new(),
             checkpoints: HashSet::new(),
             can_redo: false,

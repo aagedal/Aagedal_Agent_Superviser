@@ -631,6 +631,9 @@ pub struct Settings {
     /// Default maximum automatic fix attempts per watched PR before pausing.
     #[serde(default = "default_pr_max_fix_attempts")]
     pub pr_watch_default_max_fix_attempts: u32,
+    /// Which chat turn events raise a desktop notification (default: off).
+    #[serde(default)]
+    pub turn_notifications: crate::notify::TurnNotifications,
     /// Opt-in OS desktop notifications for watched PR events (CI failures, passes, merges).
     /// Off by default.
     #[serde(default)]
@@ -641,6 +644,10 @@ pub struct Settings {
     /// Send a PR system notification when viewing a different thread or project inside the app.
     #[serde(default = "default_true")]
     pub pr_notify_in_other_thread: bool,
+    /// "Delete old tool-call output": a daily pass shrinks tool output in old and compacted
+    /// stored chats (see `tool_output_retention`). Off by default.
+    #[serde(default)]
+    pub delete_old_tool_output: bool,
     /// Whether existing projects have had their kind inferred from their folder once. Projects
     /// were created as `Develop` before kinds were inferred, so a docs folder opened in Build mode.
     #[serde(default)]
@@ -715,9 +722,11 @@ impl Default for Settings {
             pr_watch_default_fix_target: crate::pr_watch::PrFixTarget::CurrentThread,
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
             pr_watch_default_max_fix_attempts: 3,
+            turn_notifications: crate::notify::TurnNotifications::default(),
             pr_system_notifications: false,
             pr_notify_when_unfocused: true,
             pr_notify_in_other_thread: true,
+            delete_old_tool_output: false,
             project_kinds_inferred: false,
             main_window_frame: None,
             sandbox_network: Network::default(),
@@ -1487,6 +1496,8 @@ pub struct App {
     app_update_cancel: Arc<AtomicBool>,
     /// Serializes concurrent app update checks/downloads.
     app_update_lock: tokio::sync::Mutex<()>,
+    /// Host memory pressure and what this app uses memory on, for the low-memory alert.
+    pub memory_watch: crate::memory_watch::MemoryWatch,
 }
 
 fn default_worktree_auto_cleanup_days() -> Option<u32> {
@@ -1981,6 +1992,7 @@ impl App {
             app_update_status: Mutex::new(AppUpdateStatus::Idle),
             app_update_cancel: Arc::new(AtomicBool::new(false)),
             app_update_lock: tokio::sync::Mutex::new(()),
+            memory_watch: crate::memory_watch::MemoryWatch::default(),
             hardware: Hardware::detect(),
             catalog: Catalog::bundled(),
             settings: Mutex::new(settings),
@@ -2381,6 +2393,39 @@ impl App {
                 Err(e)
             }
         }
+    }
+
+    /// Model and judge server processes this app runs (model id, name, pid), loaded or still
+    /// loading, for the low-memory alert. The judge has no model id: it isn't unloaded there.
+    pub(crate) async fn tracked_server_processes(&self) -> Vec<(Option<String>, String, u32)> {
+        let mut out: Vec<(Option<String>, String, u32)> = self
+            .running
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, r)| Some((Some(id.clone()), r.model.name.clone(), r.server.pid()?)))
+            .collect();
+        let loading: Vec<(u64, u32)> = self
+            .loading_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(load_id, pid)| (*load_id, *pid))
+            .collect();
+        if !loading.is_empty() {
+            let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+            for (load_id, pid) in loading {
+                if let Some(m) = models.iter().find(|m| m.load_id == load_id) {
+                    out.push((Some(m.id.clone()), m.name.clone(), pid));
+                }
+            }
+        }
+        if let Some(pid) = self.judge_server.lock().await.as_ref().and_then(|s| s.pid()) {
+            out.push((None, "Safety judge".into(), pid));
+        }
+        let mut seen = HashSet::new();
+        out.retain(|(_, _, pid)| seen.insert(*pid));
+        out
     }
 
     /// Whether any Apple Silicon MLX model server is currently loaded or starting.
@@ -5711,6 +5756,8 @@ impl App {
                         } else {
                             Duration::from_secs(60 * 60)
                         };
+                        // Also covers an update found by an earlier check (e.g. before a relaunch).
+                        app_bg.download_app_update_in_background().await;
                         *next_bg.lock().unwrap() = Instant::now() + backoff;
                     });
                 }

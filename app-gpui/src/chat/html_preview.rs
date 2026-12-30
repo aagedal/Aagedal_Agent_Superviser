@@ -27,6 +27,10 @@ pub(super) const PREVIEW_SCHEME: &str = "aspreview";
 /// Virtual route inside `aspreview` serving scoped shared `state.json` for validated Project Apps.
 pub(super) const APP_STATE_ROUTE: &str = "/__superviser_app_state__";
 
+/// Virtual route inside `aspreview` serving the active rendered document preview page
+/// (see `doc_preview.rs`). Served with the documents' strict no-script, no-fetch CSP.
+pub(super) const DOCUMENT_PREVIEW_ROUTE: &str = "/__superviser_document_preview__";
+
 /// Initialization script injected into the embedded Preview WebView.
 /// Exposes `window.superviserApp` ONLY when viewing a validated `.superviser/apps/<slug>/` app
 /// over the `aspreview` origin (never on localhost dev servers or ordinary HTML files).
@@ -82,6 +86,11 @@ pub(super) enum WebPreviewSource {
         project_id: Option<String>,
     },
     LocalUrl(String),
+    /// A rendered office-document page held in memory; `key` changes whenever `html` does.
+    Document {
+        key: String,
+        html: std::sync::Arc<str>,
+    },
 }
 
 /// Validates that a URL is an `http://` or `https://` loopback address suitable for live preview.
@@ -439,6 +448,8 @@ mod wry_host {
         write_protected_paths: Vec<String>,
         app_slug: Option<String>,
         project_id: Option<String>,
+        /// Page served on `DOCUMENT_PREVIEW_ROUTE` while a document preview is loaded.
+        document_html: Option<Arc<str>>,
     }
 
     pub(in super::super) struct NativeHtmlPreview {
@@ -517,6 +528,7 @@ mod wry_host {
                         guard.write_protected_paths.clear();
                         guard.app_slug = None;
                         guard.project_id = None;
+                        guard.document_html = None;
                     }
                     true
                 })
@@ -565,6 +577,32 @@ mod wry_host {
                     PREVIEW_SCHEME.to_string(),
                     move |_id, request, responder| {
                         let uri_path = request.uri().path().to_string();
+                        if uri_path == DOCUMENT_PREVIEW_ROUTE {
+                            let html = scope
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .document_html
+                                .clone();
+                            let resp = match html {
+                                Some(html) => Response::builder()
+                                    .status(200)
+                                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                    .header(header::CACHE_CONTROL, "no-store")
+                                    .header(
+                                        header::CONTENT_SECURITY_POLICY,
+                                        superviser_docs::PREVIEW_PAGE_CSP,
+                                    )
+                                    .body(Cow::Owned(html.as_bytes().to_vec()))
+                                    .unwrap(),
+                                None => Response::builder()
+                                    .status(404)
+                                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                    .body(Cow::Borrowed(b"No document preview." as &[u8]))
+                                    .unwrap(),
+                            };
+                            responder.respond(resp);
+                            return;
+                        }
                         let (root, hidden, app_slug) = {
                             let guard = scope.read().unwrap_or_else(|e| e.into_inner());
                             (
@@ -646,7 +684,23 @@ mod wry_host {
                     guard.write_protected_paths = write_protected_paths.clone();
                     guard.app_slug = app_slug.clone();
                     guard.project_id = project_id.clone();
+                    guard.document_html = None;
                     custom_protocol_url(rel_path)
+                }
+                WebPreviewSource::Document { key, html } => {
+                    // Documents never get workspace access: disarm the project scope.
+                    let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+                    guard.root = None;
+                    guard.hidden_paths.clear();
+                    guard.write_protected_paths.clear();
+                    guard.app_slug = None;
+                    guard.project_id = None;
+                    guard.document_html = Some(html.clone());
+                    format!(
+                        "{}?v={}",
+                        custom_protocol_url(DOCUMENT_PREVIEW_ROUTE),
+                        percent_encode_path(key)
+                    )
                 }
                 WebPreviewSource::LocalUrl(url) => {
                     if !is_allowed_local_preview_url(url) {
@@ -660,6 +714,7 @@ mod wry_host {
                     guard.write_protected_paths.clear();
                     guard.app_slug = None;
                     guard.project_id = None;
+                    guard.document_html = None;
                     url.clone()
                 }
             };
@@ -834,6 +889,7 @@ mod wry_host {
                 guard.write_protected_paths.clear();
                 guard.app_slug = None;
                 guard.project_id = None;
+                guard.document_html = None;
             }
             if let Some(wv) = self.webview.as_ref() {
                 let _ = wv.load_url("about:blank");

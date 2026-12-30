@@ -799,6 +799,116 @@ impl SubagentTracker {
     }
 
     /// Sub-agents triggered in `(project, parent_session)`, in creation order (hydrating from disk on first read).
+    /// "Delete old tool-call output": drops the step output and leftover live text of sub-agents
+    /// that finished at least `idle_ms` before `now_ms`, on disk and in memory. Prompts, answers,
+    /// errors and failed steps stay. Holds `persist_lock`, so it never races a persist.
+    pub fn trim_old_step_output(
+        &self,
+        now_ms: u64,
+        idle_ms: u64,
+    ) -> crate::tool_output_retention::CleanupReport {
+        let mut report = crate::tool_output_retention::CleanupReport::default();
+        let Some(root) = self.persist_dir.clone() else {
+            return report;
+        };
+        let trim = |rec: &mut SubagentRecord| -> bool {
+            let old_enough = rec.state != SubagentState::Running
+                && rec
+                    .finished_ms
+                    .is_some_and(|f| now_ms.saturating_sub(f) >= idle_ms);
+            if !old_enough {
+                return false;
+            }
+            let mut changed = rec.live_text.take().is_some() | rec.live_thinking.take().is_some();
+            for step in &mut rec.steps {
+                if step.status != "failed" && step.output.take().is_some() {
+                    changed = true;
+                }
+            }
+            changed
+        };
+        let _io_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for project_dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let Some(project) = project_dir.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            for file in std::fs::read_dir(project_dir.path()).into_iter().flatten().flatten() {
+                let path = file.path();
+                let Some(session) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".json"))
+                    .filter(|n| !n.starts_with('.'))
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                report.chats_scanned += 1;
+                let Ok(raw) = std::fs::read(&path) else {
+                    continue;
+                };
+                let snapshot: Vec<SubagentRecord> = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    // Directory names are sanitized; match the in-memory session by its file key.
+                    let same_file = |p: &str, s: &str| {
+                        sanitize_path_part(p) == project && sanitize_path_part(s) == session
+                    };
+                    let hydrated = st.hydrated.iter().any(|k| same_file(&k.0, &k.1));
+                    if !hydrated {
+                        let Ok(mut saved) = serde_json::from_slice::<Vec<SubagentRecord>>(&raw)
+                        else {
+                            continue;
+                        };
+                        let mut changed = false;
+                        for rec in &mut saved {
+                            changed |= trim(rec);
+                        }
+                        if !changed {
+                            continue;
+                        }
+                        saved
+                    } else {
+                        // Loaded sessions hold every record of the file; trim and save those.
+                        let in_memory: Vec<SubagentKey> = st
+                            .records
+                            .iter()
+                            .filter(|(_, r)| same_file(&r.project, &r.parent_session))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let mut changed = false;
+                        for key in &in_memory {
+                            if let Some(rec) = st.records.get_mut(key) {
+                                changed |= trim(rec);
+                            }
+                        }
+                        if !changed {
+                            continue;
+                        }
+                        st.order
+                            .iter()
+                            .filter(|k| in_memory.contains(k))
+                            .filter_map(|k| st.records.get(k))
+                            .cloned()
+                            .collect()
+                    }
+                };
+                let Ok(json) = serde_json::to_string_pretty(&snapshot) else {
+                    continue;
+                };
+                match write_private(&path, json.as_bytes()) {
+                    Ok(()) => {
+                        report.chats_trimmed += 1;
+                        report.bytes_freed = report
+                            .bytes_freed
+                            .saturating_add(raw.len().saturating_sub(json.len()) as u64);
+                    }
+                    Err(e) => report.errors.push(format!("{}: {e}", path.display())),
+                }
+            }
+        }
+        report
+    }
+
     pub fn for_session(&self, project: &str, parent_session: &str) -> Vec<SubagentRecord> {
         self.hydrate_session(project, parent_session);
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1600,6 +1710,74 @@ mod tests {
         assert_eq!(a[0].title, "Task A");
         assert_eq!(b[0].title, "Task B");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn retention_record(id: &str, state: SubagentState, finished_ms: Option<u64>) -> SubagentRecord {
+        serde_json::from_value(json!({
+            "id": id,
+            "project": "p1",
+            "parent_session": "chat1",
+            "role": "Explore",
+            "title": "t",
+            "prompt": "the prompt",
+            "state": state,
+            "started_ms": 1,
+            "finished_ms": finished_ms,
+            "result": "the answer",
+            "live_thinking": "hmm",
+            "cancellable": false,
+            "steps": [
+                { "id": "s1", "verb": "Read", "subject": "a.rs", "status": "completed", "output": "x".repeat(4000) },
+                { "id": "s2", "verb": "Run", "subject": "cargo", "status": "failed", "output": "boom" }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn trim_old_step_output_keeps_prompts_answers_and_failures() {
+        let dir = std::env::temp_dir().join(format!("superviser-sub-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p1")).unwrap();
+        let day = 86_400_000u64;
+        let now = 100 * day;
+        let records = vec![
+            retention_record("old", SubagentState::Completed, Some(now - 3 * day)),
+            retention_record("recent", SubagentState::Completed, Some(now - day)),
+            retention_record("running", SubagentState::Running, None),
+        ];
+        let file = dir.join("p1").join("chat1.json");
+        std::fs::write(&file, serde_json::to_string_pretty(&records).unwrap()).unwrap();
+
+        // Not loaded in memory: trims the file.
+        let tracker = SubagentTracker::in_dir(dir.clone());
+        let report = tracker.trim_old_step_output(now, 2 * day);
+        assert_eq!(report.chats_trimmed, 1);
+        assert!(report.bytes_freed > 3000);
+        let saved: Vec<SubagentRecord> =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved[0].steps[0].output, None);
+        assert_eq!(saved[0].steps[1].output.as_deref(), Some("boom"));
+        assert_eq!(saved[0].prompt, "the prompt");
+        assert_eq!(saved[0].result.as_deref(), Some("the answer"));
+        assert_eq!(saved[0].live_thinking, None);
+        assert!(saved[1].steps[0].output.is_some(), "finished a day ago: kept");
+        assert!(saved[2].steps[0].output.is_some(), "running: kept");
+
+        // Loaded in memory: trims memory too, so a later save cannot bring it back.
+        std::fs::write(&file, serde_json::to_string_pretty(&records).unwrap()).unwrap();
+        let loaded = SubagentTracker::in_dir(dir.clone());
+        assert_eq!(loaded.for_session("p1", "chat1").len(), 3);
+        let report = loaded.trim_old_step_output(now, 2 * day);
+        assert_eq!(report.chats_trimmed, 1);
+        assert_eq!(loaded.for_session("p1", "chat1")[0].steps[0].output, None);
+        let saved: Vec<SubagentRecord> =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0].steps[0].output, None);
+        // Nothing left to do on a second pass.
+        assert_eq!(loaded.trim_old_step_output(now, 2 * day).chats_trimmed, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

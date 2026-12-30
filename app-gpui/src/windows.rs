@@ -763,6 +763,17 @@ pub fn open_chat(project_id: Option<String>, cx: &mut App) {
     });
 }
 
+/// Opens (or focuses) the Chat window, switching to Chat mode if needed, then runs `on_ready`
+/// once the main window exists.
+pub fn open_chat_then(
+    cx: &mut App,
+    on_ready: impl FnOnce(AnyWindowHandle, Entity<MainWindow>, &mut App) + 'static,
+) {
+    cx.defer(move |cx| {
+        open_chat_now_then(None, cx, on_ready);
+    });
+}
+
 pub fn open_settings(initial_tab: Option<SettingsTab>, cx: &mut App) {
     cx.defer(move |cx| {
         open_settings_now(initial_tab, cx);

@@ -59,6 +59,8 @@ pub(super) struct ViewedFile {
     pub(super) highlight_line: Option<usize>,
     /// Optional 1-indexed `(anchor, end)` line selection for multi-line quoting into composer.
     pub(super) selection: Option<(usize, usize)>,
+    /// Rendered preview for office documents (see `doc_preview.rs`).
+    pub(super) doc_preview: Option<super::doc_preview::ViewedDocPreview>,
 }
 
 fn pretokenize_lines(path: &str, lines: &[String], is_binary: bool) -> Vec<PrecomputedSyntaxSpans> {
@@ -113,6 +115,7 @@ impl ViewedFile {
             byte_len,
             highlight_line,
             selection: highlight_line.map(|l| (l, l)),
+            doc_preview: None,
         }
     }
 
@@ -1011,6 +1014,7 @@ impl ChatWindow {
                         let scroll_target = viewed.highlight_line;
                         this.viewed_file = Some(viewed);
                         this.file_viewer_error = None;
+                        this.start_viewed_file_doc_preview(cx);
                         if let Some(line_no) = scroll_target {
                             this.file_viewer_code_view.read(cx).scroll_to_line(line_no);
                         }
@@ -1096,6 +1100,13 @@ impl ChatWindow {
                     return;
                 }
                 match res {
+                    // Office documents get the rendered Document preview instead of "binary".
+                    Ok((viewed, None))
+                        if viewed.is_binary
+                            && super::doc_preview::wants_document_preview(&viewed.path) =>
+                    {
+                        this.open_project_document_preview(viewed.path, cx);
+                    }
                     Ok((viewed, edit_content)) => {
                         let can_edit = edit_content.is_some();
                         let scroll_target = viewed.highlight_line;
@@ -2090,6 +2101,7 @@ impl ChatWindow {
                                 .flex_shrink_0()
                                 .gap_0p5()
                                 .items_center()
+                                .children(self.render_viewed_file_doc_toggle(cx))
                                 .when_some(sel_range, |row, (lo, hi)| {
                                     let lbl = if lo == hi {
                                         format!("Quote L{lo}")
@@ -2249,7 +2261,9 @@ impl ChatWindow {
                             .child(err),
                     )
                 })
-                .child(if viewed.is_binary {
+                .child(if let Some(doc) = self.render_viewed_file_doc_preview(p, is_dark) {
+                    doc
+                } else if viewed.is_binary {
                     div()
                         .p_4()
                         .text_xs()

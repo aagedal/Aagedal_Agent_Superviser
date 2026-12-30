@@ -5,6 +5,7 @@
 
 pub mod acp;
 pub mod agent;
+pub mod app_update_bg;
 pub mod attachments;
 pub mod automations;
 pub mod checkpoints;
@@ -19,6 +20,7 @@ pub mod host_build;
 pub mod knowledge;
 pub mod mcp_rpc;
 pub mod memory;
+pub mod memory_watch;
 pub mod notify;
 pub mod omni_duplex;
 pub mod pr_watch;
@@ -29,6 +31,7 @@ pub mod state;
 pub mod subagents;
 pub mod t3_import;
 pub mod threads;
+pub mod tool_output_retention;
 pub mod usage_history;
 pub mod voice;
 
