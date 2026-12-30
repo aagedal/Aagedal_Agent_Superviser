@@ -75,6 +75,11 @@ const JUDGE_BUFFERS: u64 = 2304 << 20;
 
 const BUNDLED: &str = include_str!("../../../catalog/curated.json");
 
+/// Most of a Basalt pack's routed experts we let it leave in the file and read from disk on demand
+/// when neither VRAM nor host RAM can hold them. Basalt publishes no speeds for this tier, so this
+/// is a conservative cap until it is measured.
+const BASALT_MAX_DISK_EXPERT_SHARE: f64 = 0.5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
     pub version: u32,
@@ -183,6 +188,12 @@ pub struct CatalogModel {
     /// is active. Defaults to Unsloth's recommended `2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_draft_n_max: Option<u32>,
+    /// A speculative-decoding draft GGUF (e.g. an MTP head published as `mtp-*.gguf`) from the same
+    /// repo and revision, saved at its repo path beside the weights so
+    /// [`crate::runtime::find_companion_draft`] pairs it with them. It is not counted in
+    /// `quant.size`: llama-server loads it only when spare memory allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf_draft: Option<crate::hub::RemoteFile>,
     /// Bytes of lookup-only embedding tables (such as Qwen4's `per_layer_token_embd.weight` Engram)
     /// that llama.cpp streams lazily from SSD when memory is tight instead of pinning in GPU memory.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -904,9 +915,13 @@ impl CatalogModel {
         self.splash_draft.as_ref().map_or(0, |d| d.size)
     }
 
-    /// Total download size on disk (primary weights + paired Splash DFlash 2 draft if any).
+    /// Total download size on disk (primary weights + paired Splash DFlash 2 draft or companion
+    /// GGUF draft if any).
     pub fn total_download_size(&self) -> u64 {
-        self.quant.size.saturating_add(self.splash_draft_bytes())
+        self.quant
+            .size
+            .saturating_add(self.splash_draft_bytes())
+            .saturating_add(self.gguf_draft.as_ref().map_or(0, |d| d.size))
     }
 
     /// Total SSD footprint after preparation (download size + repacked MoEShift experts if any).
@@ -1121,6 +1136,9 @@ impl CatalogModel {
     /// - Non-expert weights (`basalt_vram_core_bytes`), compute overhead, and KV cache stay in VRAM.
     /// - Routed MoE experts (`basalt_experts_bytes`) fill any remaining VRAM and spill overflow
     ///   experts into host system RAM (`hardware.ram_budget`).
+    /// - As a last resort, experts that fit in neither stay in the pack file and Basalt reads them
+    ///   into RAM when a layer needs them (its file tier), up to [`BASALT_MAX_DISK_EXPERT_SHARE`]
+    ///   of the experts, recorded in `ssd_offload_bytes`.
     /// - On unified-memory Blackwell Arm64 (DGX/RTX Spark), core + experts + KV share `model_budget`.
     pub fn fit_basalt_with_kv(
         &self,
@@ -1163,7 +1181,14 @@ impl CatalogModel {
             return None;
         }
 
-        let eval_tier = |context: u64, allow_ram_offload: bool| -> Option<Fit> {
+        // The slowest place an expert may live, tried in order: VRAM, then host RAM, then the file.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ExpertTier {
+            Vram,
+            Ram,
+            Disk,
+        }
+        let eval_tier = |context: u64, slowest: ExpertTier| -> Option<Fit> {
             let kv_bytes = kv_per_tok.checked_mul(context)?;
             let vram_needed_before_experts = min_vram_base.checked_add(kv_bytes)?;
             if vram_needed_before_experts > hardware.model_budget {
@@ -1171,11 +1196,15 @@ impl CatalogModel {
             }
             let spare_vram = hardware.model_budget - vram_needed_before_experts;
             let experts_in_vram = spare_vram.min(experts);
-            let experts_in_ram = experts.saturating_sub(experts_in_vram);
-            if !allow_ram_offload && experts_in_ram > 0 {
+            let experts_off_gpu = experts.saturating_sub(experts_in_vram);
+            if slowest == ExpertTier::Vram && experts_off_gpu > 0 {
                 return None;
             }
-            if experts_in_ram > hardware.ram_budget {
+            let experts_on_disk = experts_off_gpu.saturating_sub(hardware.ram_budget);
+            if experts_on_disk > 0
+                && (slowest != ExpertTier::Disk
+                    || experts_on_disk as f64 > experts as f64 * BASALT_MAX_DISK_EXPERT_SHARE)
+            {
                 return None;
             }
             let required = vram_needed_before_experts.saturating_add(experts_in_vram);
@@ -1183,8 +1212,8 @@ impl CatalogModel {
                 context,
                 required,
                 kv_ram_bytes: 0,
-                ram_offload_bytes: experts_in_ram,
-                ssd_offload_bytes: 0,
+                ram_offload_bytes: experts_off_gpu - experts_on_disk,
+                ssd_offload_bytes: experts_on_disk,
                 kv,
                 kv_in_ram: false,
             })
@@ -1196,12 +1225,18 @@ impl CatalogModel {
         tiers
             .iter()
             .map(|&c| c.min(max_context))
-            .find_map(|context| eval_tier(context, false))
+            .find_map(|context| eval_tier(context, ExpertTier::Vram))
             .or_else(|| {
                 tiers
                     .iter()
                     .map(|&c| c.min(max_context))
-                    .find_map(|context| eval_tier(context, true))
+                    .find_map(|context| eval_tier(context, ExpertTier::Ram))
+            })
+            .or_else(|| {
+                tiers
+                    .iter()
+                    .map(|&c| c.min(max_context))
+                    .find_map(|context| eval_tier(context, ExpertTier::Disk))
             })
     }
 
@@ -1235,7 +1270,9 @@ impl CatalogModel {
             }
             let low_fit = self.fit_basalt_with_kv(hardware, low_kv, tiers);
             return match (q8, low_fit) {
-                (Some(a), Some(b)) if b.context > a.context => Some(b),
+                // Smaller KV that keeps every expert off the disk beats any context gain.
+                (Some(a), Some(b)) if a.ssd_offload_bytes > 0 && b.ssd_offload_bytes == 0 => Some(b),
+                (Some(a), Some(b)) if b.context > a.context && b.ssd_offload_bytes <= a.ssd_offload_bytes => Some(b),
                 (Some(a), _) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
@@ -1536,6 +1573,7 @@ impl CatalogModel {
                 spec_draft_n_max: None,
                 lazy_bytes,
                 splash_draft: None,
+                gguf_draft: None,
                 splash_resident_bytes: 0,
                 moeshift_resident_bytes: 0,
                 moeshift_experts_bytes: 0,
@@ -1608,6 +1646,7 @@ impl CatalogModel {
                 spec_draft_n_max: None,
                 lazy_bytes,
                 splash_draft: None,
+                gguf_draft: None,
                 splash_resident_bytes: 0,
                 moeshift_resident_bytes: 0,
                 moeshift_experts_bytes: 0,
@@ -1653,6 +1692,7 @@ impl CatalogModel {
             spec_draft_n_max: None,
             lazy_bytes: 0,
             splash_draft: None,
+            gguf_draft: None,
             splash_resident_bytes: 0,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
@@ -1896,6 +1936,29 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_gguf_downloads_its_mtp_draft_without_counting_it_as_weights() {
+        let catalog = Catalog::bundled();
+        let model = catalog
+            .models
+            .iter()
+            .find(|m| m.arch == "nemochonk" && m.format == ModelFormat::Gguf)
+            .expect("NemoChonk GGUF entry");
+        let draft = model.gguf_draft.as_ref().expect("NemoChonk GGUF pins its MTP draft");
+        assert_eq!(draft.path, "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf");
+        assert_eq!(model.spec_draft_n_max, Some(1));
+        assert_eq!(model.total_download_size(), model.quant.size + draft.size);
+        assert_eq!(model.quant.size, model.quant.files.iter().map(|f| f.size).sum::<u64>());
+        // Splash and MoEShift entries of the same repo run their own drafting.
+        assert!(
+            catalog
+                .models
+                .iter()
+                .filter(|m| m.arch == "nemochonk" && m.format != ModelFormat::Gguf)
+                .all(|m| m.gguf_draft.is_none())
+        );
+    }
+
+    #[test]
     fn short_context_models_are_not_offered() {
         assert_eq!(fit(GIB, Some(1024), Some(8192), 64 * GIB, KvType::Q8), None);
     }
@@ -1907,6 +1970,11 @@ mod tests {
         assert!(catalog.models.iter().any(|m| m.format == ModelFormat::Gguf));
         assert!(catalog.models.iter().any(|m| m.format == ModelFormat::Mlx));
         for model in &catalog.models {
+            if let Some(draft) = &model.gguf_draft {
+                assert_eq!(model.format, ModelFormat::Gguf, "{} has a gguf_draft but is not a GGUF entry", model.repo);
+                assert!(quant::is_draft_file(&draft.path), "{} gguf_draft {} is not a draft file", model.repo, draft.path);
+                assert!(draft.sha256.is_some() && draft.size > 0, "{} gguf_draft is not pinned", model.repo);
+            }
             match model.format {
                 ModelFormat::Gguf => {
                     assert!(quant::allowed(&model.quant.label), "{} uses {}", model.repo, model.quant.label);
@@ -2083,6 +2151,7 @@ mod tests {
             quant: QuantGroup { label: "UD-Q4_K_M".into(), size: 33 * GIB, files: Vec::new() },
             lazy_bytes: 0,
             splash_draft: None,
+            gguf_draft: None,
             splash_resident_bytes: 0,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
@@ -2394,6 +2463,7 @@ mod tests {
             spec_draft_n_max: None,
             lazy_bytes: 0,
             splash_draft: None,
+            gguf_draft: None,
             splash_resident_bytes: 0,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
@@ -2423,10 +2493,22 @@ mod tests {
         assert!(fit.required <= rtx5070ti.model_budget);
         assert!(fit.ram_offload_bytes > 40 * GIB);
         assert!(fit.ram_offload_bytes <= rtx5070ti.ram_budget);
+        assert_eq!(fit.ssd_offload_bytes, 0, "64 GB RAM holds every overflow expert");
 
-        // 16 GB RTX 5070 Ti + only 32 GB RAM: overflow experts (~42 GiB) exceed 28 GiB RAM budget.
+        // 16 GB RTX 5070 Ti + only 32 GB RAM: the overflow experts (~42 GiB) exceed the RAM budget,
+        // so RAM fills up and the rest stay in the pack file for Basalt's file tier.
         let low_ram = Hardware::blackwell_pc(16 * GIB, 32 * GIB);
-        assert!(mistral_basalt.fit_for_hardware(&low_ram, FitOptions::default()).is_none());
+        let disk_fit = mistral_basalt
+            .fit_for_hardware(&low_ram, FitOptions::default())
+            .expect("Mistral 5 Nano Basalt reads overflow experts from the file on 32 GB RAM");
+        assert_eq!(disk_fit.ram_offload_bytes, low_ram.ram_budget);
+        assert!(disk_fit.ssd_offload_bytes > 0);
+        assert!(disk_fit.ssd_offload_bytes as f64 <= 49_627_004_928.0 * BASALT_MAX_DISK_EXPERT_SHARE);
+        assert!(disk_fit.required <= low_ram.model_budget);
+
+        // 16 GB RAM would leave more than half the experts on disk: not offered.
+        let tiny_ram = Hardware::blackwell_pc(16 * GIB, 16 * GIB);
+        assert!(mistral_basalt.fit_for_hardware(&tiny_ram, FitOptions::default()).is_none());
 
         // 8 GB Blackwell GPU: 9.55 GiB dense core doesn't even fit VRAM.
         let low_vram = Hardware::blackwell_pc(8 * GIB, 128 * GIB);

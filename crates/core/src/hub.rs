@@ -317,6 +317,21 @@ impl Hub {
         Ok(collect_mmproj_files(entries))
     }
 
+    /// One file of `repo` at `revision`, with its size and SHA-256, for pinning in the catalog.
+    pub async fn repo_file(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<RemoteFile> {
+        let url = self.tree_url(repo, revision)?;
+        let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.kind == "file" && e.path == path)
+            .with_context(|| format!("{repo}@{revision} has no file {path}"))?;
+        let (size, sha256) = match entry.lfs {
+            Some(lfs) => (lfs.size, Some(lfs.oid)),
+            None => (entry.size, None),
+        };
+        Ok(RemoteFile { path: entry.path, size, sha256 })
+    }
+
     /// Both optional companion add-on lists (`(mmproj_files, engram_tables)`) in a single HF tree request.
     pub async fn companion_addons(
         &self,

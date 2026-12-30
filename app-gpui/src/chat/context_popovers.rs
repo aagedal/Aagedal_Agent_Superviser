@@ -1768,7 +1768,12 @@ impl ChatWindow {
                         }
                         _ => superviser_core::catalog::format_context(fit.context),
                     };
-                    let meta = if fit.ram_offload_bytes > 0 {
+                    let meta = if fit.ram_offload_bytes > 0 && fit.ssd_offload_bytes > 0 {
+                        format!(
+                            "{} · {ctx_label} · VRAM + RAM + SSD",
+                            m.model.quant.label
+                        )
+                    } else if fit.ram_offload_bytes > 0 {
                         format!(
                             "{} · {ctx_label} · VRAM + RAM",
                             m.model.quant.label
@@ -1783,7 +1788,14 @@ impl ChatWindow {
                     } else {
                         format!("{} · {ctx_label}", m.model.quant.label)
                     };
-                    let offload_warning = if fit.ram_offload_bytes > 0 {
+                    let offload_warning = if fit.ram_offload_bytes > 0 && fit.ssd_offload_bytes > 0 {
+                        let vram_gb = fit.required as f64 / (1u64 << 30) as f64;
+                        let ram_gb = fit.ram_offload_bytes as f64 / (1u64 << 30) as f64;
+                        let ssd_gb = fit.ssd_offload_bytes as f64 / (1u64 << 30) as f64;
+                        Some(format!(
+                            "VRAM + RAM + disk expert offloading (~{vram_gb:.1} GiB VRAM + ~{ram_gb:.1} GiB host RAM + ~{ssd_gb:.1} GiB read from the model file on demand). Experts that fit in neither are loaded from disk when a layer needs them, so decode is much slower than with the model in memory."
+                        ))
+                    } else if fit.ram_offload_bytes > 0 {
                         let vram_gb = fit.required as f64 / (1u64 << 30) as f64;
                         let ram_gb = fit.ram_offload_bytes as f64 / (1u64 << 30) as f64;
                         Some(format!(
