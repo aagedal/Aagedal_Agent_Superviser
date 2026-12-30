@@ -1668,6 +1668,9 @@ impl SettingsWindow {
                                                         downloading
                                                             || entry.acquisition_url.is_none(),
                                                     )
+                                                    .when(entry.acquisition_url.is_none(), |b| {
+                                                        b.tooltip("This catalog entry has no download link")
+                                                    })
                                                     .label(if downloading {
                                                         "Downloading…"
                                                     } else if already {
