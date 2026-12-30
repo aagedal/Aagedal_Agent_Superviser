@@ -794,8 +794,7 @@ impl SettingsWindow {
             rows.push(kit::row_body(Textarea::new(&self.global_memory_raw_input)));
             rows.push(kit::row_body(memory_raw_footer(
                 "Saved as plain Markdown and added to every built-in agent chat. Adding or editing in Notes view turns headings into a flat list.",
-                Some(
-                    Button::new("global-mem-raw-reset")
+                raw_dirty.then(|| Button::new("global-mem-raw-reset")
                         .ghost()
                         .small()
                         .label("Reset")
@@ -805,8 +804,7 @@ impl SettingsWindow {
                                 .update(cx, |s, cx| s.set_value(raw, window, cx));
                             cx.notify();
                         })),
-                )
-                .filter(|_| raw_dirty),
+                ),
                 Button::new("global-mem-raw-save")
                     .primary()
                     .small()
@@ -973,8 +971,7 @@ impl SettingsWindow {
             rows.push(kit::row_body(Textarea::new(&editor.memory_raw_input)));
             rows.push(kit::row_body(memory_raw_footer(
                 "Saved straight to `.entropy/MEMORY.md`. Adding or editing in Notes view, or with `/memory`, turns headings into a flat list.",
-                Some(
-                    Button::new("proj-mem-raw-reset")
+                raw_dirty.then(|| Button::new("proj-mem-raw-reset")
                         .ghost()
                         .small()
                         .label("Reset")
@@ -986,8 +983,7 @@ impl SettingsWindow {
                                 cx.notify();
                             }
                         })),
-                )
-                .filter(|_| raw_dirty),
+                ),
                 Button::new("proj-mem-raw-save")
                     .primary()
                     .small()
