@@ -19,6 +19,7 @@ pub mod host_build;
 pub mod knowledge;
 pub mod mcp_rpc;
 pub mod memory;
+pub mod memory_watch;
 pub mod notify;
 pub mod omni_duplex;
 pub mod pr_watch;

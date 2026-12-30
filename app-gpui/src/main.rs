@@ -17,6 +17,7 @@ mod format;
 mod learn;
 mod learn_view;
 mod main_window;
+mod memory_alert;
 mod settings;
 mod setup;
 mod theme;
@@ -376,6 +377,7 @@ fn main() {
                 setup_opening: false,
                 icon_refresh_gen: 0,
             });
+            crate::memory_alert::start(&backend, cx);
 
             // Closing the last window hides the Dock icon while keeping the menu bar app alive.
             cx.on_window_closed(|cx, window_id| {
@@ -633,6 +635,16 @@ fn main() {
                             TrayAction::UnloadAll => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 backend.spawn_unload_model(None);
+                            }
+                            TrayAction::UnloadForMemory(model_id) => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                crate::memory_alert::free_memory(
+                                    &backend,
+                                    superviser_backend::memory_watch::MemoryAction::Unload {
+                                        model_id,
+                                    },
+                                    cx,
+                                );
                             }
                             TrayAction::StopServer => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();

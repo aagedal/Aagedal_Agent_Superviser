@@ -1442,6 +1442,8 @@ pub struct App {
     app_update_cancel: Arc<AtomicBool>,
     /// Serializes concurrent app update checks/downloads.
     app_update_lock: tokio::sync::Mutex<()>,
+    /// Host memory pressure and what this app uses memory on, for the low-memory alert.
+    pub memory_watch: crate::memory_watch::MemoryWatch,
 }
 
 fn default_worktree_auto_cleanup_days() -> Option<u32> {
@@ -1936,6 +1938,7 @@ impl App {
             app_update_status: Mutex::new(AppUpdateStatus::Idle),
             app_update_cancel: Arc::new(AtomicBool::new(false)),
             app_update_lock: tokio::sync::Mutex::new(()),
+            memory_watch: crate::memory_watch::MemoryWatch::default(),
             hardware: Hardware::detect(),
             catalog: Catalog::bundled(),
             settings: Mutex::new(settings),
@@ -2336,6 +2339,39 @@ impl App {
                 Err(e)
             }
         }
+    }
+
+    /// Model and judge server processes this app runs (model id, name, pid), loaded or still
+    /// loading, for the low-memory alert. The judge has no model id: it isn't unloaded there.
+    pub(crate) async fn tracked_server_processes(&self) -> Vec<(Option<String>, String, u32)> {
+        let mut out: Vec<(Option<String>, String, u32)> = self
+            .running
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, r)| Some((Some(id.clone()), r.model.name.clone(), r.server.pid()?)))
+            .collect();
+        let loading: Vec<(u64, u32)> = self
+            .loading_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(load_id, pid)| (*load_id, *pid))
+            .collect();
+        if !loading.is_empty() {
+            let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+            for (load_id, pid) in loading {
+                if let Some(m) = models.iter().find(|m| m.load_id == load_id) {
+                    out.push((Some(m.id.clone()), m.name.clone(), pid));
+                }
+            }
+        }
+        if let Some(pid) = self.judge_server.lock().await.as_ref().and_then(|s| s.pid()) {
+            out.push((None, "Safety judge".into(), pid));
+        }
+        let mut seen = HashSet::new();
+        out.retain(|(_, _, pid)| seen.insert(*pid));
+        out
     }
 
     /// Whether any Apple Silicon MLX model server is currently loaded or starting.
