@@ -57,4 +57,5 @@ pub use dsp::{AcousticEchoCanceller, normalize_speech_chunk};
 pub use engine::{
     FileTranscription, LiveChannelStream, LoadedSpeechModel, SpeakerChannel, SpeechModelLoadTarget,
     TranscriptSegment, TranscriptionConfig, build_vad, clean_transcript_text, format_timestamp,
+    merge_continuation_segments, merge_into_paragraphs,
 };
