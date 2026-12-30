@@ -100,6 +100,7 @@ mod sidebar_list;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
+mod thread_group_style;
 mod types;
 mod ux_enhancements;
 mod visuals;
@@ -367,6 +368,8 @@ pub struct ChatWindow {
     pending_quotes: Vec<side_chat::AssistantQuote>,
     pending_voice_drafts: Vec<ux_enhancements::VoiceDraft>,
     thread_groups: Vec<ux_enhancements::ThreadGroup>,
+    /// Group whose "Icon and colour" picker is open.
+    thread_group_style_editing: Option<String>,
     show_new_group_input: bool,
     new_group_input: Entity<InputState>,
     _new_group_input_sub: Subscription,
@@ -1765,6 +1768,7 @@ impl ChatWindow {
             pending_quotes: Vec::new(),
             pending_voice_drafts: Vec::new(),
             thread_groups,
+            thread_group_style_editing: None,
             show_new_group_input: false,
             new_group_input,
             _new_group_input_sub: new_group_input_sub,
