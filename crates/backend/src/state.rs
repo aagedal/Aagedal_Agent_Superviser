@@ -5679,6 +5679,8 @@ impl App {
                         } else {
                             Duration::from_secs(60 * 60)
                         };
+                        // Also covers an update found by an earlier check (e.g. before a relaunch).
+                        app_bg.download_app_update_in_background().await;
                         *next_bg.lock().unwrap() = Instant::now() + backoff;
                     });
                 }

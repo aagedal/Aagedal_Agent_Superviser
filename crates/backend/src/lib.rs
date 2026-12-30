@@ -5,6 +5,7 @@
 
 pub mod acp;
 pub mod agent;
+pub mod app_update_bg;
 pub mod attachments;
 pub mod automations;
 pub mod checkpoints;

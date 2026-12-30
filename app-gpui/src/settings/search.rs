@@ -111,7 +111,7 @@ pub(super) const SEARCH_ITEMS: &[SearchItem] = &[
     item("MCP servers", "mcp tools servers integrations plugins connect", T::Mcp, R::None, S::Always),
     // Help
     item("Logs", "logs troubleshooting errors debug llama-server crash", T::Logs, R::None, S::Always),
-    item("Version and updates", "version update about check for updates release", T::About, R::None, S::Always),
+    item("Version and updates", "version update about check for updates release download restart automatic", T::About, R::None, S::Always),
 ];
 
 /// Items matching `query`, best first: every typed word must start a word in the title,
