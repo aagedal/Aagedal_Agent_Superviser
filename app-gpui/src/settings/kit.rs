@@ -81,7 +81,7 @@ pub(super) fn page_header_with_actions(
 }
 
 /// The small muted heading above a group's card.
-fn section_title(title: impl Into<SharedString>, p: Palette) -> impl IntoElement {
+pub(super) fn section_title(title: impl Into<SharedString>, p: Palette) -> impl IntoElement {
     div()
         .px_1()
         .text_xs()

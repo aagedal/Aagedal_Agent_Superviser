@@ -378,7 +378,7 @@ impl SettingsWindow {
                             .label(if matches!(update_status, AppUpdateStatus::Checking) {
                                 "Checking…"
                             } else {
-                                "Check for Updates"
+                                "Check for updates"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.check_app_update_now(cx);

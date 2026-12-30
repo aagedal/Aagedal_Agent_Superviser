@@ -7,6 +7,8 @@ use superviser_core::knowledge::{
     release_tag_from_iso,
 };
 
+use gpui_kit::component::switch::Switch;
+
 use super::kit;
 use super::*;
 
@@ -316,14 +318,14 @@ impl SettingsWindow {
         let skills_count = self.global_skills.len();
 
         let wiki_label = if wiki_count > 0 {
-            format!("Wiki & Docs ({wiki_count})")
+            format!("Wiki & docs ({wiki_count})")
         } else {
-            "Wiki & Docs".to_string()
+            "Wiki & docs".to_string()
         };
         let live_label = if active_feeds > 0 {
-            format!("Live Data ({active_feeds})")
+            format!("Live data ({active_feeds})")
         } else {
-            "Live Data".to_string()
+            "Live data".to_string()
         };
         let skills_label = if skills_count > 0 {
             format!("Skills ({skills_count})")
@@ -546,26 +548,37 @@ impl SettingsWindow {
                                 superviser_core::knowledge::kiwix_auto_install_supported();
                             let installing = self.kiwix_installing;
                             let install_err = self.kiwix_install_error.clone();
+                            let tone = if can_auto_install { p.warn } else { p.bad };
                             col.child(
                                 v_flex()
+                                    .px_3()
+                                    .py_2p5()
                                     .gap_1p5()
+                                    .rounded(px(10.0))
+                                    .bg(tone.opacity(0.08))
+                                    .border_1()
+                                    .border_color(tone.opacity(0.35))
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap_x_3()
+                                            .gap_y_2()
                                             .items_center()
                                             .flex_wrap()
                                             .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(14.0))
+                                                    .text_color(tone),
+                                            )
+                                            .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w(px(220.0))
                                                     .text_xs()
-                                                    .text_color(if can_auto_install {
-                                                        p.warn
-                                                    } else {
-                                                        p.bad
-                                                    })
+                                                    .text_color(p.text)
                                                     .child(if can_auto_install {
-                                                        "Offline ZIM reader (kiwix-serve) isn’t installed yet — it downloads automatically when needed, or you can install it now."
+                                                        "The offline reader (kiwix-serve) isn't installed yet. It downloads on its own the first time it's needed, or you can get it now."
                                                     } else {
-                                                        "Offline ZIM reader (kiwix-serve) not found — install kiwix-serve or set SUPERVISER_KIWIX_SERVE."
+                                                        "The offline reader (kiwix-serve) isn't installed, so Wikipedia and docs archives can't be searched. Install kiwix-serve, or set SUPERVISER_KIWIX_SERVE to its path."
                                                     }),
                                             )
                                             .when(can_auto_install, |row| {
@@ -816,7 +829,7 @@ impl SettingsWindow {
                                                                 .child(
                                                                     Tag::secondary()
                                                                         .small()
-                                                                        .child("Guide Pack"),
+                                                                        .child("Guide pack"),
                                                                 ),
                                                         )
                                                         .child(
@@ -1882,7 +1895,7 @@ impl SettingsWindow {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Live News (RSS) & Weather"),
+                                    .child("Live news & weather"),
                             )
                             .child(
                                 Tag::secondary()
@@ -1912,7 +1925,7 @@ impl SettingsWindow {
                     .items_center()
                     .child(
                         Checkbox::new("feeds-news-toggle")
-                            .label("RSS News Reader (news_headlines)")
+                            .label("News headlines (news_headlines)")
                             .checked(settings.news_enabled)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let enabled = *checked;
@@ -1926,7 +1939,7 @@ impl SettingsWindow {
                     )
                     .child(
                         Checkbox::new("feeds-weather-toggle")
-                            .label("Weather Forecast (get_weather)")
+                            .label("Weather forecast (get_weather)")
                             .checked(settings.weather_enabled)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let enabled = *checked;
@@ -2172,81 +2185,65 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let settings = self.backend.app.knowledge.settings();
-        v_flex()
-            .p_3()
-            .gap_2p5()
-            .rounded(px(10.0))
-            .bg(p.panel)
-            .border_1()
-            .border_color(p.line)
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Update & storage settings"),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("Suggest updates when a library is older than:"),
-                    )
-                    .child(h_flex().gap_1p5().flex_wrap().children(
-                        STALE_THRESHOLD_PRESETS_DAYS.iter().enumerate().map(|(i, &preset)| {
-                            let active = settings.stale_after_days == preset;
-                            let mut btn = Button::new(("kstale", i))
-                                .xsmall()
-                                .label(stale_preset_label(preset));
-                            if active {
-                                btn = btn.primary();
-                            }
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
+        let view = cx.entity().downgrade();
+        kit::section(
+            "Updates & storage",
+            [
+                kit::row(
+                    "Suggest updates after",
+                    Some("When a library gets older than this, Knowledge offers a newer copy.".into()),
+                    kit::segmented(
+                        "knowledge-stale-after",
+                        STALE_THRESHOLD_PRESETS_DAYS
+                            .iter()
+                            .map(|&preset| (preset, stale_preset_label(preset).into(), None)),
+                        settings.stale_after_days,
+                        move |preset, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
                                 this.update_knowledge_settings_async(
-                                    move |next| {
-                                        next.stale_after_days = preset;
-                                    },
+                                    move |next| next.stale_after_days = preset,
                                     cx,
                                 );
-                            }))
-                        }),
-                    )),
-            )
-            .child(
-                Checkbox::new("knowledge-keep-old")
-                    .checked(settings.keep_old_versions)
-                    .label("Keep older versions on disk when updating")
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        let keep = *checked;
-                        this.update_knowledge_settings_async(
-                            move |next| {
-                                next.keep_old_versions = keep;
-                            },
-                            cx,
-                        );
-                    })),
-            )
-            .child(div().text_xs().text_color(p.muted).child(
-                "Off by default so updating large archives like full English Wikipedia doesn't silently double disk usage. Only the active snapshot is searched.",
-            ))
-            .child(
-                Checkbox::new("knowledge-auto-check")
-                    .checked(settings.auto_check_updates)
-                    .label(
-                        "Automatically check for newer library & guide pack releases when online",
-                    )
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        let auto_check = *checked;
-                        this.update_knowledge_settings_async(
-                            move |next| {
-                                next.auto_check_updates = auto_check;
-                            },
-                            cx,
-                        );
-                    })),
-            )
+                            });
+                        },
+                        p,
+                    ),
+                    p,
+                ),
+                kit::row(
+                    "Keep older versions",
+                    Some(
+                        "Off by default, so updating a large archive like full Wikipedia doesn't double its disk use. Only the newest copy is searched."
+                            .into(),
+                    ),
+                    Switch::new("knowledge-keep-old")
+                        .checked(settings.keep_old_versions)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let keep = *checked;
+                            this.update_knowledge_settings_async(
+                                move |next| next.keep_old_versions = keep,
+                                cx,
+                            );
+                        })),
+                    p,
+                ),
+                kit::row(
+                    "Check for updates automatically",
+                    Some("Looks for newer libraries and guide packs while you're online.".into()),
+                    Switch::new("knowledge-auto-check")
+                        .checked(settings.auto_check_updates)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let auto_check = *checked;
+                            this.update_knowledge_settings_async(
+                                move |next| next.auto_check_updates = auto_check,
+                                cx,
+                            );
+                        })),
+                    p,
+                ),
+            ],
+            p,
+        )
     }
 
     fn render_curated_packs_section(

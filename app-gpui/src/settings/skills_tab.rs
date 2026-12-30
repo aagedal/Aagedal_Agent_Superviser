@@ -4,6 +4,7 @@
 //! - Import skills from GitHub (`owner/repo` or URL), local folders, or other harnesses
 //! - One-click Curated Skill Packs (starting with Theo / T3's `t3dotgg/tstack`)
 
+use super::kit;
 use super::*;
 use superviser_backend::skills::{
     CURATED_SKILL_COLLECTIONS, Skill, SkillScope, delete_skill, discover_global_skills,
@@ -665,15 +666,10 @@ impl SettingsWindow {
                             .justify_between()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(format!(
-                                        "Installed Global Skills ({})",
-                                        self.global_skills.len()
-                                    )),
-                            )
+                            .child(kit::section_title(
+                                format!("Installed skills ({})", self.global_skills.len()),
+                                p,
+                            ))
                             .child(
                                 Button::new("settings-skills-open-dir")
                                     .ghost()
@@ -827,12 +823,7 @@ impl SettingsWindow {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Curated Skill Collections"),
-                    )
+                    .child(kit::section_title("Skill collections", p))
                     .children(CURATED_SKILL_COLLECTIONS.iter().enumerate().map(
                         |(c_idx, collection)| {
                             let selected = self
@@ -1052,7 +1043,7 @@ impl SettingsWindow {
                         div()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Import Skills from GitHub or Other Harnesses"),
+                            .child("Import skills from GitHub or other agents"),
                     )
                     .child(div().text_xs().text_color(p.muted).child(
                         "Paste any GitHub repo containing `SKILL.md` files (for example `t3dotgg/tstack` or `anthropics/skills`), or import your existing skills from another coding agent.",
