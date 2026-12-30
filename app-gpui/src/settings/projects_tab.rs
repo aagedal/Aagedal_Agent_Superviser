@@ -2852,7 +2852,7 @@ impl SettingsWindow {
                                                 .child(if global_mcp_on {
                                                     "MCP servers (uncheck to disable for this project)"
                                                 } else {
-                                                    "MCP servers (globally off in Settings → MCP)"
+                                                    "MCP servers (globally off in Settings → MCP tools)"
                                                 }),
                                         )
                                         .child(
