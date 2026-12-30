@@ -897,6 +897,32 @@ pub(crate) fn format_log_tail_snippet(log_file: &Path) -> Option<String> {
     Some(lines[start..].join("\n"))
 }
 
+/// `SIGTERM` / `SIGKILL` (the same numbers on macOS and Linux).
+#[cfg(unix)]
+pub const SIGTERM: i32 = 15;
+#[cfg(unix)]
+pub const SIGKILL: i32 = 9;
+
+/// Sends `sig` to process group `pgid` with `kill(2)` directly — no `/bin/kill` subprocess, so it
+/// never blocks an async worker on fork/exec. `sig` 0 probes whether any member is alive.
+/// Returns `true` if the signal was delivered.
+#[cfg(unix)]
+pub fn signal_group(pgid: u32, sig: i32) -> bool {
+    unix_kill_pgid(pgid, sig) == 0
+}
+
+/// Sends `sig` to the single process `pid` with `kill(2)`. Returns `true` if delivered.
+#[cfg(unix)]
+pub fn signal_pid(pid: u32, sig: i32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    match i32::try_from(pid) {
+        Ok(p) if p > 0 => unsafe { kill(p, sig) == 0 },
+        _ => false,
+    }
+}
+
 #[cfg(unix)]
 fn unix_kill_pgid(pgid: u32, sig: i32) -> i32 {
     unsafe extern "C" {
@@ -1668,17 +1694,16 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
             && matches_server(pid)
         {
             tracing::info!("stopping a model server left from an earlier run (pid {pid})");
-            let pgid = format!("-{pid}");
-            let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
-            let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+            signal_group(pid, SIGTERM);
+            signal_pid(pid, SIGTERM);
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline && matches_server(pid) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             if matches_server(pid) {
                 tracing::warn!("force-killing unresponsive leftover model server (pid {pid})");
-                let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
-                let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+                signal_group(pid, SIGKILL);
+                signal_pid(pid, SIGKILL);
             }
         }
         let _ = std::fs::remove_file(path);

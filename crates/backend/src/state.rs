@@ -6146,12 +6146,9 @@ impl App {
                     let initial_cmd = read_live_pid_command_sync(pid);
                     #[cfg(unix)]
                     {
-                        let _ = std::process::Command::new("/bin/kill")
-                            .args(["-TERM", &format!("-{pid}")])
-                            .output();
-                        let _ = std::process::Command::new("/bin/kill")
-                            .arg(pid.to_string())
-                            .output();
+                        use superviser_core::runtime::{SIGTERM, signal_group, signal_pid};
+                        signal_group(pid, SIGTERM);
+                        signal_pid(pid, SIGTERM);
                     }
                     let superseded = self
                         .app
@@ -6192,12 +6189,9 @@ impl App {
                         if initial_cmd.is_some()
                             && read_live_pid_command_sync(pid) == initial_cmd
                         {
-                            let _ = std::process::Command::new("/bin/kill")
-                                .args(["-KILL", &format!("-{pid}")])
-                                .output();
-                            let _ = std::process::Command::new("/bin/kill")
-                                .args(["-KILL", &pid.to_string()])
-                                .output();
+                            use superviser_core::runtime::{SIGKILL, signal_group, signal_pid};
+                            signal_group(pid, SIGKILL);
+                            signal_pid(pid, SIGKILL);
                         }
                     }
                 }
