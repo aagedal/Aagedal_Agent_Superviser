@@ -4,6 +4,7 @@
 //! - Spacious right inspector with primary action bar, side-by-side GGUF / MLX / Splash format
 //!   comparison (downloaded/running promoted to the top), Add-ons, and Engine & Storage settings.
 
+use super::kit;
 use super::*;
 
 impl SettingsWindow {
@@ -3344,7 +3345,7 @@ impl SettingsWindow {
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(p.text)
-                            .child("Default agents by role (Advanced)"),
+                            .child("Default agents by role"),
                     )
                     .child(
                         div()
@@ -3727,17 +3728,20 @@ impl SettingsWindow {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_3()
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_0p5()
                             .child(
                                 div()
                                     .text_base()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Engine, roles & storage settings"),
+                                    .child("Engine & roles"),
                             )
                             .child(div().text_xs().text_color(p.muted).child(
-                                "Default agents by role (Code / Review / Plan), local runtimes, memory & context policy, and conversation caching. Appearance lives in Settings → General.",
+                                "How models load, unload and remember conversations. The defaults suit most Macs; tuning lives under Advanced. Appearance is in Settings → General.",
                             )),
                     )
                     .child(
@@ -3751,6 +3755,228 @@ impl SettingsWindow {
                             })),
                     ),
             )
+            // Saved conversations card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Checkbox::new("save-conversations")
+                                    .checked(save_convs)
+                                    .disabled(self.save_convs_saving)
+                                    .label("Save each model's last conversation to disk for instant resume")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.set_save_conversations_async(*checked, cx);
+                                    })),
+                            )
+                            .when(conv_summary.count > 0, |row| {
+                                if self.confirm_clear_convs {
+                                    row.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new("confirm-clear-convs")
+                                                    .danger()
+                                                    .small()
+                                                    .label("Confirm clear")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_conversations_async(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("cancel-clear-convs")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_clear_convs = false;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                } else {
+                                    row.child(
+                                        Button::new("clear-convs")
+                                            .small()
+                                            .label("Clear saved")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_convs = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }
+                            }),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(if conv_summary.count > 0 {
+                        format!(
+                            "{} saved ({} on disk, limit {}).",
+                            conv_summary.count,
+                            gib(conv_summary.bytes),
+                            gib(conv_summary.limit)
+                        )
+                    } else {
+                        "No saved model conversations on disk yet.".into()
+                    })),
+            )
+            // Idle auto-unload card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Auto-unload idle models"),
+                            )
+                            .child(
+                                h_flex().gap_1().children(
+                                    [
+                                        (None, "Never"),
+                                        (Some(15u32), "15m"),
+                                        (Some(30), "30m"),
+                                        (Some(60), "1h"),
+                                        (Some(120), "2h"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(ix, (mins, label))| {
+                                        let selected = idle_unload == mins;
+                                        let mut btn = Button::new(("idle-unload", ix))
+                                            .small()
+                                            .label(label);
+                                        if selected {
+                                            btn = btn.primary();
+                                        }
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) =
+                                                this.backend.app.set_idle_unload_minutes(mins)
+                                            {
+                                                this.set_notice(format!("{e:#}"), true, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(match idle_unload {
+                        Some(m) => {
+                            let after = if m >= 60 && m % 60 == 0 {
+                                let h = m / 60;
+                                format!("{h} hour{}", if h == 1 { "" } else { "s" })
+                            } else {
+                                format!("{m} minute{}", if m == 1 { "" } else { "s" })
+                            };
+                            format!(
+                                "Unloads any idle model after {after} to free memory (saving its conversation first when enabled)."
+                            )
+                        }
+                        None => "Models stay loaded until unloaded manually or another model needs room.".into(),
+                    }))
+                    .when(idle_unload.is_some(), |card| {
+                        card.child(
+                            Checkbox::new("notify-idle-unload")
+                                .checked(notify_idle_unload)
+                                .label("Show a system notification when a model is auto-unloaded")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    if let Err(e) =
+                                        this.backend.app.set_notify_idle_unload(*checked)
+                                    {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            // Other apps discovery card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Checkbox::new("use-other-apps")
+                                    .checked(use_other)
+                                    .label("Use models other apps already downloaded (LM Studio, Ollama, oMLX, HF cache)")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        let prev = {
+                                            let mut s = this.backend.app.settings.lock_or_recover();
+                                            let prev = s.use_other_apps;
+                                            s.use_other_apps = *checked;
+                                            prev
+                                        };
+                                        if let Err(e) = this.backend.app.save_settings() {
+                                            this.backend.app.settings.lock_or_recover().use_other_apps = prev;
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                            return;
+                                        }
+                                        this.trigger_rescan(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("rescan-models")
+                                    .small()
+                                    .disabled(self.rescanning)
+                                    .label(if self.rescanning { "Scanning…" } else { "Rescan" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_rescan(cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(if found_basalt > 0 {
+                        format!(
+                            "Found {found_gguf} usable GGUF models, {found_mlx} usable MLX models, and {found_basalt} usable Basalt models from other apps."
+                        )
+                    } else {
+                        format!(
+                            "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
+                        )
+                    })),
+            )
+            .child(kit::fold_header(
+                "engine-advanced",
+                "Advanced: roles, memory & runtimes",
+                "Agent roles, runtime updates, memory reserve, context size, KV cache, Hugging Face token",
+                self.engine_advanced_open,
+                cx.listener(|this, _, _, cx| {
+                    this.engine_advanced_open = !this.engine_advanced_open;
+                    cx.notify();
+                }),
+                p,
+            ))
+            .when(self.engine_advanced_open, |col| {
+                col
             .child(self.render_agent_roles_card(p, cx))
             // Local runtimes card (Splash stays hidden until installed)
             .child(
@@ -4018,215 +4244,6 @@ impl SettingsWindow {
                     .child(div().text_xs().text_color(p.muted).child(format!(
                         "Updates install into app storage without interrupting loaded models. {last_checked_note}"
                     ))),
-            )
-            // Other apps discovery card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Checkbox::new("use-other-apps")
-                                    .checked(use_other)
-                                    .label("Use models other apps already downloaded (LM Studio, Ollama, oMLX, HF cache)")
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        let prev = {
-                                            let mut s = this.backend.app.settings.lock_or_recover();
-                                            let prev = s.use_other_apps;
-                                            s.use_other_apps = *checked;
-                                            prev
-                                        };
-                                        if let Err(e) = this.backend.app.save_settings() {
-                                            this.backend.app.settings.lock_or_recover().use_other_apps = prev;
-                                            this.set_notice(format!("{e:#}"), true, cx);
-                                            return;
-                                        }
-                                        this.trigger_rescan(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("rescan-models")
-                                    .small()
-                                    .disabled(self.rescanning)
-                                    .label(if self.rescanning { "Scanning…" } else { "Rescan" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_rescan(cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(if found_basalt > 0 {
-                        format!(
-                            "Found {found_gguf} usable GGUF models, {found_mlx} usable MLX models, and {found_basalt} usable Basalt models from other apps."
-                        )
-                    } else {
-                        format!(
-                            "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
-                        )
-                    })),
-            )
-            // Saved conversations card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Checkbox::new("save-conversations")
-                                    .checked(save_convs)
-                                    .disabled(self.save_convs_saving)
-                                    .label("Save each model's last conversation to disk for instant resume")
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.set_save_conversations_async(*checked, cx);
-                                    })),
-                            )
-                            .when(conv_summary.count > 0, |row| {
-                                if self.confirm_clear_convs {
-                                    row.child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .child(
-                                                Button::new("confirm-clear-convs")
-                                                    .danger()
-                                                    .small()
-                                                    .label("Confirm clear")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.clear_conversations_async(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("cancel-clear-convs")
-                                                    .ghost()
-                                                    .small()
-                                                    .label("Cancel")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.confirm_clear_convs = false;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                } else {
-                                    row.child(
-                                        Button::new("clear-convs")
-                                            .small()
-                                            .label("Clear saved")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.confirm_clear_convs = true;
-                                                cx.notify();
-                                            })),
-                                    )
-                                }
-                            }),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(if conv_summary.count > 0 {
-                        format!(
-                            "{} saved ({} on disk, limit {}).",
-                            conv_summary.count,
-                            gib(conv_summary.bytes),
-                            gib(conv_summary.limit)
-                        )
-                    } else {
-                        "No saved model conversations on disk yet.".into()
-                    })),
-            )
-            // Idle auto-unload card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Auto-unload idle models"),
-                            )
-                            .child(
-                                h_flex().gap_1().children(
-                                    [
-                                        (None, "Never"),
-                                        (Some(15u32), "15m"),
-                                        (Some(30), "30m"),
-                                        (Some(60), "1h"),
-                                        (Some(120), "2h"),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(ix, (mins, label))| {
-                                        let selected = idle_unload == mins;
-                                        let mut btn = Button::new(("idle-unload", ix))
-                                            .small()
-                                            .label(label);
-                                        if selected {
-                                            btn = btn.primary();
-                                        }
-                                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) =
-                                                this.backend.app.set_idle_unload_minutes(mins)
-                                            {
-                                                this.set_notice(format!("{e:#}"), true, cx);
-                                            } else {
-                                                cx.notify();
-                                            }
-                                        }))
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(match idle_unload {
-                        Some(m) => {
-                            let after = if m >= 60 && m % 60 == 0 {
-                                let h = m / 60;
-                                format!("{h} hour{}", if h == 1 { "" } else { "s" })
-                            } else {
-                                format!("{m} minute{}", if m == 1 { "" } else { "s" })
-                            };
-                            format!(
-                                "Unloads any idle model after {after} to free memory (saving its conversation first when enabled)."
-                            )
-                        }
-                        None => "Models stay loaded until unloaded manually or another model needs room.".into(),
-                    }))
-                    .when(idle_unload.is_some(), |card| {
-                        card.child(
-                            Checkbox::new("notify-idle-unload")
-                                .checked(notify_idle_unload)
-                                .label("Show a system notification when a model is auto-unloaded")
-                                .on_click(cx.listener(|this, checked, _, cx| {
-                                    if let Err(e) =
-                                        this.backend.app.set_notify_idle_unload(*checked)
-                                    {
-                                        this.set_notice(format!("{e:#}"), true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    }),
             )
             // Reserve for other apps card
             .child({
@@ -4737,6 +4754,7 @@ impl SettingsWindow {
                     ),
             )
             .child(self.render_hf_token_card(cx))
+            })
     }
 
     fn render_cloud_split(
