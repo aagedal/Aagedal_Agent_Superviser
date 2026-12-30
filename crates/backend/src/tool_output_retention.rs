@@ -87,7 +87,10 @@ pub struct TrimStats {
 
 impl TrimStats {
     pub fn changed(&self) -> bool {
-        self.outputs_deleted + self.outputs_shortened + self.inputs_shortened + self.reasoning_removed
+        self.outputs_deleted
+            + self.outputs_shortened
+            + self.inputs_shortened
+            + self.reasoning_removed
             > 0
     }
 }
@@ -98,12 +101,15 @@ pub enum TrimRule {
     /// Idle long enough: drop tool output, shrink inputs, drop reasoning.
     Idle,
     /// Shorten long tool input/output before the compaction boundary (exclusive).
-    Compacted { before_index: usize },
+    Compacted {
+        before_index: usize,
+    },
     None,
 }
 
 fn as_u64(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+    v.as_u64()
+        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
 }
 
 /// Picks the rule for a chat transcript (raw JSON so fields from newer Entropy versions survive).
@@ -116,7 +122,11 @@ pub fn rule_for(chat: &Value, now: u64) -> TrimRule {
             return TrimRule::None;
         }
     }
-    let idle_after = if subagent.is_some() { SUBAGENT_IDLE_SECS } else { THREAD_IDLE_SECS };
+    let idle_after = if subagent.is_some() {
+        SUBAGENT_IDLE_SECS
+    } else {
+        THREAD_IDLE_SECS
+    };
     if now.saturating_sub(updated) >= idle_after {
         return TrimRule::Idle;
     }
@@ -124,7 +134,9 @@ pub fn rule_for(chat: &Value, now: u64) -> TrimRule {
         let created = comp.get("created").and_then(as_u64).unwrap_or(now);
         let before = comp.get("before_index").and_then(as_u64).unwrap_or(0) as usize;
         if before > 0 && now.saturating_sub(created) >= COMPACTED_GRACE_SECS {
-            return TrimRule::Compacted { before_index: before };
+            return TrimRule::Compacted {
+                before_index: before,
+            };
         }
     }
     TrimRule::None
@@ -153,7 +165,12 @@ fn tool_names(messages: &[Value]) -> HashMap<String, String> {
         if msg.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
-        for call in msg.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+        for call in msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             if let (Some(id), Some(name)) = (
                 call.get("id").and_then(Value::as_str),
                 call.pointer("/function/name").and_then(Value::as_str),
@@ -170,9 +187,12 @@ fn tool_message_text(msg: &Value) -> Option<&str> {
     match msg.get("content")? {
         Value::String(s) => Some(s),
         Value::Array(parts) => parts.iter().find_map(|p| {
-            matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text"))
-                .then(|| p.get("text").and_then(Value::as_str))
-                .flatten()
+            matches!(
+                p.get("type").and_then(Value::as_str),
+                Some("text" | "input_text")
+            )
+            .then(|| p.get("text").and_then(Value::as_str))
+            .flatten()
         }),
         _ => None,
     }
@@ -191,7 +211,13 @@ pub fn tool_output_failed(tool_name: &str, text: &str) -> bool {
 /// `true` when one of the last three non-empty lines is a `(exit code N)` footer with N ≠ 0,
 /// `(killed by a signal)` or `(timed out…)`, as Entropy's command runner writes them.
 fn command_output_has_failure_footer(output: &str) -> bool {
-    for line in output.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+    for line in output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+    {
         let Some(inner) = line.strip_prefix('(').and_then(|l| l.strip_suffix(')')) else {
             continue;
         };
@@ -338,7 +364,10 @@ fn shorten_tool_content(msg: &mut Value, command: bool) -> bool {
         Some(Value::Array(parts)) => {
             let mut changed = false;
             for part in parts {
-                if !matches!(part.get("type").and_then(Value::as_str), Some("text" | "input_text")) {
+                if !matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text")
+                ) {
                     continue;
                 }
                 if let Some(Value::String(s)) = part.get_mut("text") {
@@ -391,7 +420,10 @@ fn trim_idle(messages: &mut [Value]) -> TrimStats {
                 };
                 for call in calls {
                     let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                    let name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+                    let name = call
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     if is_protected_tool(name) || failed.contains(id) {
                         continue;
                     }
@@ -401,7 +433,10 @@ fn trim_idle(messages: &mut [Value]) -> TrimStats {
                 }
             }
             Some("tool") => {
-                let id = msg.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                let id = msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let name = names.get(id).map(String::as_str).unwrap_or("");
                 if is_protected_tool(name) || failed.contains(id) {
                     continue;
@@ -412,7 +447,10 @@ fn trim_idle(messages: &mut [Value]) -> TrimStats {
                     continue;
                 }
                 if let Some(obj) = msg.as_object_mut() {
-                    obj.insert("content".into(), Value::String(DELETED_OUTPUT_MARKER.into()));
+                    obj.insert(
+                        "content".into(),
+                        Value::String(DELETED_OUTPUT_MARKER.into()),
+                    );
                     stats.outputs_deleted += 1;
                 }
             }
@@ -434,7 +472,10 @@ fn trim_compacted(messages: &mut [Value], end: usize) -> TrimStats {
                 };
                 for call in calls {
                     let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                    let name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+                    let name = call
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     if is_protected_tool(name) || failed.contains(id) {
                         continue;
                     }
@@ -444,7 +485,10 @@ fn trim_compacted(messages: &mut [Value], end: usize) -> TrimStats {
                 }
             }
             Some("tool") => {
-                let id = msg.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                let id = msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let name = names.get(id).map(String::as_str).unwrap_or("");
                 if is_protected_tool(name) || failed.contains(id) {
                     continue;
@@ -491,7 +535,10 @@ fn valid_id(id: &str) -> bool {
 
 /// Same filter Entropy uses: `<alphanumeric id>.json` (skips `*.checkpoints.json` sidecars).
 fn chat_id_for_path(path: &Path) -> Option<&str> {
-    path.file_name()?.to_str()?.strip_suffix(".json").filter(|id| valid_id(id))
+    path.file_name()?
+        .to_str()?
+        .strip_suffix(".json")
+        .filter(|id| valid_id(id))
 }
 
 #[derive(Debug, Deserialize)]
@@ -517,9 +564,8 @@ fn forked_from_live(headers: &[ChatHeader], now: u64) -> HashSet<String> {
         .collect();
     let mut protected = HashSet::new();
     for h in headers {
-        let live = h.subagent.is_none()
-            && !h.archived
-            && now.saturating_sub(h.updated) < THREAD_IDLE_SECS;
+        let live =
+            h.subagent.is_none() && !h.archived && now.saturating_sub(h.updated) < THREAD_IDLE_SECS;
         if !live {
             continue;
         }
@@ -550,7 +596,10 @@ fn replace_if_unchanged(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = path.with_file_name(format!(".{name}.{}.{nanos}{TEMP_SUFFIX}", std::process::id()));
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{nanos}{TEMP_SUFFIX}",
+        std::process::id()
+    ));
     let result = (|| -> std::io::Result<bool> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -582,7 +631,10 @@ fn remove_stale_temp_files(dir: &Path) {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with('.') && n.ends_with(TEMP_SUFFIX))
-            && entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff);
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < cutoff);
         if stale {
             let _ = std::fs::remove_file(path);
         }
@@ -801,7 +853,12 @@ impl App {
             }
         }
         // A parent with a running sub-agent; the sub-agent's own transcript says "running".
-        busy.extend(self.subagents.active_count_by_session().into_keys().map(|(_, sid)| sid));
+        busy.extend(
+            self.subagents
+                .active_count_by_session()
+                .into_keys()
+                .map(|(_, sid)| sid),
+        );
         busy
     }
 
@@ -822,10 +879,10 @@ impl App {
         let busy = self.chats_in_use();
         let mut report =
             clean_chats_dir(&self.paths.data.join("chats"), now, &|id| busy.contains(id));
-        report.absorb(self.subagents.trim_old_step_output(
-            now.saturating_mul(1000),
-            SUBAGENT_IDLE_SECS * 1000,
-        ));
+        report.absorb(
+            self.subagents
+                .trim_old_step_output(now.saturating_mul(1000), SUBAGENT_IDLE_SECS * 1000),
+        );
         let mut status = CleanupStatus::load(&self.paths.data);
         status.last_run = Some(now);
         status.last_freed_bytes = report.bytes_freed;
@@ -858,7 +915,8 @@ impl App {
                     && app.tool_output_cleanup_status().auto_pass_due(now_unix())
                 {
                     let bg = Arc::clone(&app);
-                    let _ = tokio::task::spawn_blocking(move || bg.clean_old_tool_output_now()).await;
+                    let _ =
+                        tokio::task::spawn_blocking(move || bg.clean_old_tool_output_now()).await;
                 }
                 drop(app);
                 tokio::time::sleep(LOOP_CHECK_INTERVAL).await;
@@ -941,7 +999,10 @@ mod tests {
         assert_eq!(rule_for(&chat, NOW), TrimRule::Idle);
         let stats = trim_chat(&mut chat, NOW);
         assert_eq!(stats.outputs_deleted, 2, "{stats:?}");
-        assert_eq!(stats.inputs_shortened, 1, "only the long cargo command: {stats:?}");
+        assert_eq!(
+            stats.inputs_shortened, 1,
+            "only the long cargo command: {stats:?}"
+        );
         assert_eq!(stats.reasoning_removed, 1);
 
         let msgs = chat["messages"].as_array().unwrap();
@@ -994,7 +1055,8 @@ mod tests {
         assert_eq!(rule_for(&running, NOW), TrimRule::None);
 
         let mut fresh = fixture(days_ago(1));
-        fresh["subagent"] = json!({ "parent_chat": "parent", "call_id": "c9", "role": "explore", "model": "m" });
+        fresh["subagent"] =
+            json!({ "parent_chat": "parent", "call_id": "c9", "role": "explore", "model": "m" });
         assert_eq!(rule_for(&fresh, NOW), TrimRule::None);
     }
 
@@ -1011,7 +1073,10 @@ mod tests {
         }
         chat["compaction"] = json!({ "before_index": 7, "summary": "s", "created": days_ago(3) });
         let original = chat.clone();
-        assert_eq!(rule_for(&chat, NOW), TrimRule::Compacted { before_index: 7 });
+        assert_eq!(
+            rule_for(&chat, NOW),
+            TrimRule::Compacted { before_index: 7 }
+        );
         let stats = trim_chat(&mut chat, NOW);
         assert_eq!(stats.outputs_shortened, 2, "{stats:?}");
         assert_eq!(stats.outputs_deleted, 0);
@@ -1026,7 +1091,10 @@ mod tests {
         let out = msgs[3]["content"].as_str().unwrap();
         let orig_out = original["messages"][3]["content"].as_str().unwrap();
         assert!(out.ends_with("(exit code 0)"));
-        let kept: String = orig_out.chars().skip(orig_out.chars().count() - 2000).collect();
+        let kept: String = orig_out
+            .chars()
+            .skip(orig_out.chars().count() - 2000)
+            .collect();
         assert!(out.ends_with(&kept));
         assert!(out.starts_with('['));
         // Failed step, sub-agent, reasoning, and everything after the boundary untouched.
@@ -1063,19 +1131,32 @@ mod tests {
         let image = json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", big("A", 20_000)) } });
         let mut msgs = vec![
             json!({ "role": "assistant", "content": "", "tool_calls": [call("i1", "read", json!({ "path": "shot.png" }))] }),
-            tool("i1", json!([{ "type": "text", "text": big("caption ", 5000) }, image.clone()])),
+            tool(
+                "i1",
+                json!([{ "type": "text", "text": big("caption ", 5000) }, image.clone()]),
+            ),
         ];
         let stats = trim_compacted(&mut msgs, 2);
         assert_eq!(stats.outputs_shortened, 1);
         assert_eq!(msgs[1]["content"][1], image);
-        assert!(msgs[1]["content"][0]["text"].as_str().unwrap().chars().count() <= COMPACTED_OUTPUT_MAX_CHARS);
+        assert!(
+            msgs[1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= COMPACTED_OUTPUT_MAX_CHARS
+        );
     }
 
     #[test]
     fn idle_trim_replaces_image_output_and_leaves_tiny_output() {
         let mut msgs = vec![
             json!({ "role": "assistant", "content": "", "tool_calls": [call("i1", "read", json!({})), call("i2", "glob", json!({}))] }),
-            tool("i1", json!([{ "type": "image_url", "image_url": { "url": big("data:", 9000) } }])),
+            tool(
+                "i1",
+                json!([{ "type": "image_url", "image_url": { "url": big("data:", 9000) } }]),
+            ),
             tool("i2", "ok"),
         ];
         let stats = trim_idle(&mut msgs);
@@ -1094,7 +1175,10 @@ mod tests {
         assert!(tool_output_failed("bash", "...\n(killed by a signal)"));
         assert!(tool_output_failed("bash", "...\n(timed out after 120s)"));
         assert!(!tool_output_failed("bash", "ok\n(exit code 0)"));
-        assert!(!tool_output_failed("read", "fine\n(exit code 1)"), "only commands use exit footers");
+        assert!(
+            !tool_output_failed("read", "fine\n(exit code 1)"),
+            "only commands use exit footers"
+        );
         assert!(!tool_output_failed("read", "all good"));
     }
 
@@ -1120,13 +1204,14 @@ mod tests {
 
     #[test]
     fn live_forks_protect_their_ancestors() {
-        let h = |id: &str, parent: Option<&str>, updated: u64, archived: bool, sub: bool| ChatHeader {
-            id: id.into(),
-            updated,
-            parent_id: parent.map(Into::into),
-            subagent: sub.then_some(serde::de::IgnoredAny),
-            archived,
-        };
+        let h =
+            |id: &str, parent: Option<&str>, updated: u64, archived: bool, sub: bool| ChatHeader {
+                id: id.into(),
+                updated,
+                parent_id: parent.map(Into::into),
+                subagent: sub.then_some(serde::de::IgnoredAny),
+                archived,
+            };
         let headers = vec![
             h("root", None, days_ago(90), false, false),
             h("mid", Some("root"), days_ago(60), false, false),
@@ -1138,7 +1223,10 @@ mod tests {
         ];
         let p = forked_from_live(&headers, NOW);
         assert!(p.contains("mid") && p.contains("root"));
-        assert!(!p.contains("oldroot"), "a fork idle for 30+ days no longer protects");
+        assert!(
+            !p.contains("oldroot"),
+            "a fork idle for 30+ days no longer protects"
+        );
         assert!(!p.contains("archroot"), "an archived fork does not protect");
         assert!(!p.contains("live"));
     }
@@ -1147,7 +1235,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "superviser-retention-{tag}-{}-{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1160,7 +1251,11 @@ mod tests {
         std::fs::create_dir_all(&proj).unwrap();
         let write = |id: &str, mut v: Value| {
             v["id"] = json!(id);
-            std::fs::write(proj.join(format!("{id}.json")), serde_json::to_vec(&v).unwrap()).unwrap();
+            std::fs::write(
+                proj.join(format!("{id}.json")),
+                serde_json::to_vec(&v).unwrap(),
+            )
+            .unwrap();
         };
         write("idle", fixture(days_ago(40)));
         write("busy", fixture(days_ago(40)));
@@ -1191,21 +1286,34 @@ mod tests {
         let size_after = std::fs::metadata(proj.join("idle.json")).unwrap().len();
         assert_eq!(report.bytes_freed, size_before - size_after);
         assert!(!stale_tmp.exists(), "crash leftovers are removed");
-        assert_eq!(std::fs::read(&sidecar).unwrap(), b"[]", "checkpoint sidecars untouched");
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"[]",
+            "checkpoint sidecars untouched"
+        );
 
-        let trimmed: Value = serde_json::from_slice(&std::fs::read(proj.join("idle.json")).unwrap()).unwrap();
+        let trimmed: Value =
+            serde_json::from_slice(&std::fs::read(proj.join("idle.json")).unwrap()).unwrap();
         assert_eq!(trimmed["messages"][2]["content"], DELETED_OUTPUT_MARKER);
-        assert_eq!(trimmed["updated"], days_ago(40), "activity time is preserved");
+        assert_eq!(
+            trimmed["updated"],
+            days_ago(40),
+            "activity time is preserved"
+        );
         // Field order is preserved (Entropy reads `subagent` from the file's first 8 KiB).
         let raw = String::from_utf8(std::fs::read(proj.join("idle.json")).unwrap()).unwrap();
         assert!(raw.find("\"subagent\"").unwrap() < raw.find("\"messages\"").unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(proj.join("idle.json")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(proj.join("idle.json"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let busy: Value = serde_json::from_slice(&std::fs::read(proj.join("busy.json")).unwrap()).unwrap();
+        let busy: Value =
+            serde_json::from_slice(&std::fs::read(proj.join("busy.json")).unwrap()).unwrap();
         assert_ne!(busy["messages"][2]["content"], DELETED_OUTPUT_MARKER);
 
         // A second pass finds nothing left to do.
