@@ -2793,7 +2793,7 @@ impl ChatWindow {
                             });
                         let is_latest_assistant = last_assistant_idx == Some(block_idx);
                         let can_regenerate = is_latest_assistant && !self.busy && !self.compacting;
-                        let stats_footer = self.turn_stats_footer(block_id);
+                        let stats_footer = self.turn_stats_footer(block_id, *msg_index);
                         col.child(
                             h_flex()
                                 .mt_0p5()

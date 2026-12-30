@@ -1577,6 +1577,7 @@ impl ChatWindow {
             let snap = terminal_output_snapshot.clone();
             cx.new(|cx| terminal_drawer::TerminalOutputView::new(chat_ent, snap, cx))
         };
+        let show_turn_stats = backend.app.show_turn_stats();
         let mut this = Self {
             backend,
             focus_handle,
@@ -1657,7 +1658,7 @@ impl ChatWindow {
             acp_usage_updated_this_turn: false,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
-            turn_stats: HashMap::new(),
+            turn_stats: Default::default(),
             chat_mode: if initial_desk_mode {
                 ChatMode::Desk
             } else {
@@ -2044,7 +2045,7 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
-            show_turn_stats: true,
+            show_turn_stats,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
             visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),

@@ -4335,6 +4335,8 @@ pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) ->
     app.knowledge
         .citations
         .copy_for_fork(project_id, chat_id, &forked.id, keep_messages);
+    app.turn_stats
+        .copy_for_fork(project_id, chat_id, &forked.id, keep_messages);
     Ok(forked)
 }
 
@@ -5258,9 +5260,11 @@ async fn run_project_turn(
         speech_provider.is_some(),
     );
 
+    let last_metrics: Arc<Mutex<Option<(String, entropy::TurnMetrics)>>> = Default::default();
     let sink = Arc::new(BusEventSink {
         bus: app.bus.clone(),
         pending_approvals: app.chats.pending_approvals.clone(),
+        last_metrics: last_metrics.clone(),
     });
     let cfg = TurnConfig {
         store,
@@ -5306,30 +5310,7 @@ async fn run_project_turn(
         }
         sources.sort_by_key(|s| s.ref_id);
         if !sources.is_empty() {
-            let find_assistant_from = |start: usize| {
-                chat.messages
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .rev()
-                    .find(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant"))
-                    .map(|(idx, _)| idx)
-            };
-            let assistant_pos = if chat.messages.len() > turn_start_len {
-                find_assistant_from(turn_start_len)
-            } else {
-                None
-            }
-            .or_else(|| {
-                // Auto-compaction shrunk `chat.messages` mid-turn; locate the assistant reply
-                // after the final user message instead of skipping past the compacted slice.
-                let last_user = chat
-                    .messages
-                    .iter()
-                    .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-                    .map_or(0, |idx| idx + 1);
-                find_assistant_from(last_user)
-            });
+            let assistant_pos = final_assistant_index(&chat.messages, turn_start_len);
             if let Some(msg_index) = assistant_pos {
                 let text = assistant_message_text(&chat.messages[msg_index]);
                 let valid_ids: Vec<u32> = sources.iter().map(|s| s.ref_id).collect();
@@ -5354,7 +5335,55 @@ async fn run_project_turn(
         }
     }
 
+    let metrics = last_metrics
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .filter(|(c, _)| c == &chat.id)
+        .map(|(_, m)| m);
+    if let Some(metrics) = metrics
+        && !session.is_deleted(&chat.id)
+        && let Some(msg_index) = final_assistant_index(&chat.messages, turn_start_len)
+    {
+        if let Err(e) = app
+            .turn_stats
+            .record(&project.id, &chat.id, msg_index, metrics.clone())
+        {
+            tracing::warn!("failed to save turn stats: {e:#}");
+        }
+        app.bus.emit(AppEvent::Chat(ChatEvent::TurnStats {
+            chat: chat.id.clone(),
+            msg_index,
+            metrics,
+        }));
+    }
+
     result
+}
+
+/// Index of the final assistant message a turn produced: the last one after `turn_start_len`,
+/// or, when auto-compaction shrank the history mid-turn, the last one after the final user
+/// message.
+fn final_assistant_index(messages: &[Value], turn_start_len: usize) -> Option<usize> {
+    let find_assistant_from = |start: usize| {
+        messages
+            .iter()
+            .enumerate()
+            .skip(start)
+            .rev()
+            .find(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            .map(|(idx, _)| idx)
+    };
+    if messages.len() > turn_start_len
+        && let Some(idx) = find_assistant_from(turn_start_len)
+    {
+        return Some(idx);
+    }
+    let last_user = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .map_or(0, |idx| idx + 1);
+    find_assistant_from(last_user)
 }
 
 fn assistant_message_text(msg: &Value) -> String {
@@ -5471,6 +5500,9 @@ impl ToolProvider for AskUserToolProvider {
 struct BusEventSink {
     bus: EventBus,
     pending_approvals: ApprovalMap,
+    /// The last turn metrics the harness reported, with their chat, so they can be saved with
+    /// the chat once the turn ends.
+    last_metrics: Arc<Mutex<Option<(String, entropy::TurnMetrics)>>>,
 }
 
 impl EventSink for BusEventSink {
@@ -5538,7 +5570,11 @@ impl EventSink for BusEventSink {
                 cache_write,
                 estimated,
             },
-            HarnessEvent::Metrics { chat, metrics } => ChatEvent::Metrics { chat, metrics },
+            HarnessEvent::Metrics { chat, metrics } => {
+                *self.last_metrics.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((chat.clone(), metrics.clone()));
+                ChatEvent::Metrics { chat, metrics }
+            }
             HarnessEvent::Notice { chat, text } => ChatEvent::Notice { chat, text },
             HarnessEvent::Tasks { chat, tasks } => ChatEvent::Tasks { chat, tasks },
             HarnessEvent::State { chat, busy, error } => {
@@ -7331,6 +7367,7 @@ mod tests {
         let sink = BusEventSink {
             bus,
             pending_approvals: chats.pending_approvals.clone(),
+            last_metrics: Default::default(),
         };
         sink.emit(HarnessEvent::ToolOutput {
             chat: "chat-1".into(),
@@ -7436,6 +7473,7 @@ mod tests {
         let sink = BusEventSink {
             bus,
             pending_approvals: chats.pending_approvals.clone(),
+            last_metrics: Default::default(),
         };
         sink.emit(HarnessEvent::Usage {
             chat: "chat-1".into(),
@@ -7613,6 +7651,7 @@ mod tests {
         let sink = BusEventSink {
             bus,
             pending_approvals: chats.pending_approvals.clone(),
+            last_metrics: Default::default(),
         };
         let metrics = entropy::TurnMetrics {
             steps: 2,
@@ -8236,6 +8275,7 @@ background = false
         let sink = BusEventSink {
             bus,
             pending_approvals: chats.pending_approvals.clone(),
+            last_metrics: Default::default(),
         };
         let items = vec![
             entropy::TaskItem {

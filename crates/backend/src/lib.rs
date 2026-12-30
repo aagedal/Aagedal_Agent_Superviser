@@ -32,6 +32,7 @@ pub mod subagents;
 pub mod t3_import;
 pub mod threads;
 pub mod tool_output_retention;
+pub mod turn_stats;
 pub mod usage_history;
 pub mod voice;
 

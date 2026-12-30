@@ -908,7 +908,7 @@ mod session_cache_tests {
             usage: None,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
-            turn_stats: HashMap::new(),
+            turn_stats: Default::default(),
             subagents: Vec::new(),
             checkpoints: HashSet::new(),
             can_redo: false,

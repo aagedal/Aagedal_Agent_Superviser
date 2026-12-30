@@ -229,7 +229,7 @@ impl CitationStore {
     }
 }
 
-fn sanitize_segment(s: &str) -> String {
+pub(crate) fn sanitize_segment(s: &str) -> String {
     let clean: String = s
         .chars()
         .map(|c| {

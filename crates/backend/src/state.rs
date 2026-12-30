@@ -634,6 +634,9 @@ pub struct Settings {
     /// Which chat turn events raise a desktop notification (default: off).
     #[serde(default)]
     pub turn_notifications: crate::notify::TurnNotifications,
+    /// Whether finished replies show the per-turn token stats footer (default: on).
+    #[serde(default = "default_true")]
+    pub show_turn_stats: bool,
     /// Opt-in OS desktop notifications for watched PR events (CI failures, passes, merges).
     /// Off by default.
     #[serde(default)]
@@ -723,6 +726,7 @@ impl Default for Settings {
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
             pr_watch_default_max_fix_attempts: 3,
             turn_notifications: crate::notify::TurnNotifications::default(),
+            show_turn_stats: true,
             pr_system_notifications: false,
             pr_notify_when_unfocused: true,
             pr_notify_in_other_thread: true,
@@ -1450,6 +1454,8 @@ pub struct App {
     pub subagents: Arc<crate::subagents::SubagentTracker>,
     /// Turn-level Git workspace checkpoints for `/rewind` and "This Chat" diff view.
     pub checkpoints: Arc<crate::checkpoints::CheckpointStore>,
+    /// Per-turn token stats of built-in harness chats, keyed by message index.
+    pub turn_stats: Arc<crate::turn_stats::TurnStatsStore>,
     /// Offline Kiwix ZIM knowledge libraries, lazy `kiwix-serve` lifecycle, and per-chat citations.
     pub knowledge: Arc<crate::knowledge::KnowledgeManager>,
     /// Live RSS/Atom news feeds and Open-Meteo weather tools for internet-enabled projects.
@@ -2032,6 +2038,7 @@ impl App {
             engines: crate::acp::Engines::default(),
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
+            turn_stats: Arc::new(crate::turn_stats::TurnStatsStore::in_dir(paths.turn_stats_dir())),
             knowledge,
             feeds,
             speech,
@@ -9415,6 +9422,7 @@ impl App {
         self.checkpoints
             .delete_chat(project_root.as_deref(), project, chat);
         self.knowledge.citations.delete_chat(project, chat);
+        self.turn_stats.delete_chat(project, chat);
         self.subagents.delete_session(project, chat);
         self.threads.forget_thread(project, chat);
         if let Some(wt_path) = wt_root {
@@ -9648,6 +9656,7 @@ impl App {
         self.threads.forget_project(id);
         self.mcp_caps.revoke_project(id);
         self.knowledge.citations.delete_project(id);
+        self.turn_stats.delete_project(id);
         self.pr_watcher.remove_project(id);
         self.automations.remove_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");

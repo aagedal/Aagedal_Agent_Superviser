@@ -124,6 +124,22 @@ impl App {
             .turn_notifications
     }
 
+    /// Whether finished replies show the per-turn token stats footer (on by default).
+    pub fn show_turn_stats(&self) -> bool {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .show_turn_stats
+    }
+
+    pub fn set_show_turn_stats(&self, show: bool) -> anyhow::Result<()> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .show_turn_stats = show;
+        self.save_settings()
+    }
+
     pub fn set_turn_notifications(&self, value: TurnNotifications) -> anyhow::Result<()> {
         self.settings
             .lock()

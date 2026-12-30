@@ -1064,6 +1064,18 @@ impl ChatWindow {
                     cx.notify();
                 }
             }
+            ChatEvent::TurnStats {
+                chat,
+                msg_index,
+                metrics,
+            } => {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
+                    self.turn_stats.insert_saved(msg_index, metrics);
+                    cx.notify();
+                }
+            }
             ChatEvent::Notice { chat, text } => {
                 if self.engine == ChatEngine::Builtin
                     && self.active_session.as_deref() == Some(chat.as_str())
