@@ -420,6 +420,10 @@ impl ChatWindow {
                 docs.push(p.clone());
             } else if is_supported_audio_file(p) {
                 audio.push(p.clone());
+            } else {
+                // Other types and folders: the image flow adds them to the draft by path when the
+                // agent can read them, or explains why not.
+                images.push(p.clone());
             }
         }
         if !images.is_empty() {

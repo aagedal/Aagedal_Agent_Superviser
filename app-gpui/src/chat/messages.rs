@@ -2793,6 +2793,7 @@ impl ChatWindow {
                             });
                         let is_latest_assistant = last_assistant_idx == Some(block_idx);
                         let can_regenerate = is_latest_assistant && !self.busy && !self.compacting;
+                        let stats_footer = self.turn_stats_footer(block_id);
                         col.child(
                             h_flex()
                                 .mt_0p5()
@@ -3151,6 +3152,20 @@ impl ChatWindow {
                                                 .child("↩ Undo"),
                                         )
                                     })
+                                })
+                                .when_some(stats_footer, |row, (label, tip)| {
+                                    row.child(
+                                        div()
+                                            .id(("turn-stats", block_id))
+                                            .ml_auto()
+                                            .pl_2()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .font_family(crate::design::font::MONO)
+                                            .text_color(p.muted.opacity(0.7))
+                                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                            .child(label),
+                                    )
                                 }),
                         )
                     })

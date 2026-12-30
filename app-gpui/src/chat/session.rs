@@ -851,6 +851,7 @@ impl ChatWindow {
                     usage: self.usage,
                     last_turn_metrics: self.last_turn_metrics.clone(),
                     session_metrics: self.session_metrics.clone(),
+                    turn_stats: self.turn_stats.clone(),
                     subagents: self.subagents.clone(),
                     checkpoints: self.checkpoints.clone(),
                     can_redo: self.can_redo,
@@ -1161,6 +1162,7 @@ impl ChatWindow {
         self.usage = None;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
+        self.turn_stats.clear();
         self.busy = false;
         self.working_since = None;
         self.working_phase = WorkingPhase::ReadingPrompt;
@@ -1284,6 +1286,7 @@ impl ChatWindow {
             self.usage = snap.usage;
             self.last_turn_metrics = snap.last_turn_metrics;
             self.session_metrics = snap.session_metrics;
+            self.turn_stats = snap.turn_stats;
             self.subagents = snap.subagents;
             self.checkpoints = snap.checkpoints;
             self.can_redo = snap.can_redo;
@@ -2192,9 +2195,20 @@ impl ChatWindow {
         if paths.is_empty() {
             return;
         }
+        // Too-large or non-image files go into the draft by path when the agent can read them.
+        let (paths, diverted_errors) = self.divert_unattachable_paths(paths, window, cx);
+        if paths.is_empty() {
+            if !diverted_errors.is_empty() {
+                self.attach_notice = Some(diverted_errors.join(" · "));
+            }
+            cx.notify();
+            return;
+        }
         let remaining = MAX_IMAGES_PER_MESSAGE.saturating_sub(self.pending_images.len());
         if remaining == 0 {
-            self.attach_notice = Some(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+            let mut errors = diverted_errors;
+            errors.push(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+            self.attach_notice = Some(errors.join(" · "));
             cx.notify();
             return;
         }
@@ -2225,6 +2239,7 @@ impl ChatWindow {
             let Ok((loaded, mut errors)) = rx.await else {
                 return;
             };
+            errors.splice(0..0, diverted_errors);
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.chat_gen != mine {
                     return;
@@ -4518,6 +4533,7 @@ impl ChatWindow {
         self.tasks_expanded = false;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
+        self.turn_stats.clear();
         self.expanded_full_diffs.clear();
         self.clear_file_caches();
         self.sessions_error = None;

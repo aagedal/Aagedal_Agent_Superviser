@@ -79,6 +79,7 @@ mod ask_user_card;
 mod command_palette;
 mod composer_ux;
 mod diff_review;
+mod effort_step;
 mod file_viewer;
 mod html_preview;
 mod split_pane;
@@ -93,14 +94,18 @@ mod info_panel;
 mod input;
 mod messages;
 mod minimap;
+mod path_fallback;
 mod presenter;
 mod prompt_link_ui;
+mod queue_reorder;
 mod session;
 mod side_chat;
 mod sidebar_list;
+mod skill_expand;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
+mod turn_stats;
 mod types;
 mod ux_enhancements;
 mod visuals;
@@ -237,6 +242,8 @@ pub struct ChatWindow {
     acp_usage_updated_this_turn: bool,
     last_turn_metrics: Option<TurnMetrics>,
     session_metrics: TurnMetrics,
+    /// Per-turn token stats pinned to each turn's final reply block.
+    turn_stats: turn_stats::TurnStatsMap,
     chat_mode: ChatMode,
     show_desk_drawer: bool,
     desk_tab: DeskDrawerTab,
@@ -509,6 +516,8 @@ pub struct ChatWindow {
     repo_prs_gen: u64,
     hash_pr_selected: usize,
     hash_pr_dismissed_token: Option<String>,
+    /// `:skill` text-expander picker state.
+    colon_skill: skill_expand::ColonSkillState,
     hash_pr_scroll: ScrollHandle,
     known_pr_mentions: HashMap<u64, git::PrListItem>,
     known_pr_mentions_project: Option<String>,
@@ -649,6 +658,8 @@ pub struct ChatWindow {
     expanded_cli_groups: HashSet<usize>,
     // Whole-turn folding, tool-call visibility mode, long-thread turn windowing, and long user-prompt folding
     tool_visibility: turn_folding::ToolCallVisibility,
+    /// Show the token stats footer under finished replies.
+    show_turn_stats: bool,
     expanded_turn_folds: HashSet<usize>,
     expanded_user_prompts: HashSet<usize>,
     visible_turn_window: Option<usize>,
@@ -1294,6 +1305,9 @@ impl ChatWindow {
                             return;
                         }
                     }
+                    if this.accept_colon_skill(window, cx) {
+                        return;
+                    }
                     this.send_current(window, cx);
                 }
                 InputEvent::Change => {
@@ -1330,6 +1344,7 @@ impl ChatWindow {
                     } else {
                         this.hash_pr_dismissed_token = None;
                     }
+                    this.colon_skill_on_change(&raw_val);
                     if this.composer.read(cx).value().is_empty() {
                         this.empty_chat_entered_at = Instant::now();
                         this.empty_hint_phase = 0;
@@ -1635,6 +1650,7 @@ impl ChatWindow {
             acp_usage_updated_this_turn: false,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
+            turn_stats: HashMap::new(),
             chat_mode: if initial_desk_mode {
                 ChatMode::Desk
             } else {
@@ -1893,6 +1909,7 @@ impl ChatWindow {
             repo_prs_gen: 0,
             hash_pr_selected: 0,
             hash_pr_dismissed_token: None,
+            colon_skill: Default::default(),
             hash_pr_scroll: ScrollHandle::new(),
             known_pr_mentions: HashMap::new(),
             known_pr_mentions_project: None,
@@ -2018,6 +2035,7 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
+            show_turn_stats: true,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
             visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
@@ -5070,6 +5088,9 @@ impl ChatWindow {
             .active_hash_query(cx)
             .and_then(|(start, tok)| self.render_hash_pr_menu(start, &tok, p, cx))
         {
+            dock = dock.child(menu);
+        }
+        if let Some(menu) = self.render_colon_skill_menu(p, cx) {
             dock = dock.child(menu);
         }
         if let Some(strip) = self.render_enhance_controls_strip(p, cx) {
@@ -9026,20 +9047,12 @@ impl Render for ChatWindow {
             .track_focus(&self.focus_handle)
             .key_context("ChatWindow")
             .can_drop(|value, _, _| {
-                value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
-                    paths.paths().iter().any(|path| {
-                        attachments::is_supported_image_path(path)
-                            || superviser_docs::is_supported_document_file(path)
-                            || superviser_speech::is_supported_audio_file(path)
-                    })
-                })
+                value
+                    .downcast_ref::<ExternalPaths>()
+                    .is_some_and(|paths| path_fallback::accepts_external_drop(paths.paths()))
             })
             .drag_over::<ExternalPaths>(move |style, paths, _, _| {
-                if paths.paths().iter().any(|path| {
-                    attachments::is_supported_image_path(path)
-                        || superviser_docs::is_supported_document_file(path)
-                        || superviser_speech::is_supported_audio_file(path)
-                }) {
+                if path_fallback::accepts_external_drop(paths.paths()) {
                     style
                         .border_2()
                         .border_color(drop_accent)

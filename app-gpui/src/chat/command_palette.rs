@@ -27,6 +27,7 @@ pub(super) enum PaletteAction {
     CycleChatMode,
     OpenModelPicker,
     OpenReasoningPicker,
+    StepReasoning(isize),
     OpenProjectFilter,
     ToggleGitCommit,
     ToggleSkills,
@@ -52,6 +53,7 @@ pub(super) enum PaletteAction {
     PreviousTurn,
     NextTurn,
     CycleToolVisibility,
+    ToggleTurnStats,
     ToggleSideChat,
     ClearSessionDivider,
     PopOutCurrentThread,
@@ -369,6 +371,24 @@ impl ChatWindow {
             885,
         );
         push_action(
+            "Lower reasoning effort",
+            Some("Step thinking depth down one level"),
+            Some("⌃⇧,"),
+            IconName::Sparkles,
+            "reasoning thinking effort decrease less faster down step",
+            PaletteAction::StepReasoning(-1),
+            884,
+        );
+        push_action(
+            "Raise reasoning effort",
+            Some("Step thinking depth up one level"),
+            Some("⌃⇧."),
+            IconName::Sparkles,
+            "reasoning thinking effort increase more deeper up step",
+            PaletteAction::StepReasoning(1),
+            883,
+        );
+        push_action(
             "Filter sidebar by project",
             Some("Open project filter popout"),
             Some("⌘⇧P"),
@@ -665,6 +685,19 @@ impl ChatWindow {
             "tool calls visibility zen hide successful quiet clean",
             PaletteAction::CycleToolVisibility,
             819,
+        );
+        push_action(
+            if self.show_turn_stats {
+                "Hide token stats under replies"
+            } else {
+                "Show token stats under replies"
+            },
+            Some("Input and output tokens, speed and time for each finished turn"),
+            None,
+            IconName::Eye,
+            "turn stats tokens input output prompt completion cached tok/s speed footer usage",
+            PaletteAction::ToggleTurnStats,
+            818,
         );
         push_action(
             if self.show_side_chat {
@@ -1097,6 +1130,10 @@ impl ChatWindow {
                 self.show_reasoning_popover = true;
                 cx.notify();
             }
+            PaletteAction::StepReasoning(delta) => {
+                self.step_reasoning_effort(delta, cx);
+                self.focus_composer(window, cx);
+            }
             PaletteAction::OpenProjectFilter => self.open_projects_popout(window, cx),
             PaletteAction::ToggleGitCommit => self.toggle_commit_panel(window, cx),
             PaletteAction::ToggleSkills => {
@@ -1207,6 +1244,10 @@ impl ChatWindow {
             }
             PaletteAction::CycleToolVisibility => {
                 self.cycle_tool_visibility(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleTurnStats => {
+                self.toggle_turn_stats(cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::ToggleSideChat => {

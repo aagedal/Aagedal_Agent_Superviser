@@ -5187,6 +5187,7 @@ impl ChatWindow {
                     ("⌘I / ⌘O / ⌘⇧D / ⌘⇧J", "Toggle Workspace Dock / Files Viewer / Diff / Desk"),
                     ("⌘J / ⌘\\", "Toggle integrated Terminal / Split Thread View"),
                     ("⌘⇧P / ⌘⇧M / ⌘⇧R", "Projects filter / model selector / reasoning effort"),
+                    ("⌃⇧, / ⌃⇧.", "Lower / raise reasoning effort one level"),
                     ("⌘, / ⌘⇧T / ⌘⌥L", "Open Settings / Automations / Learn"),
                 ],
             ),

@@ -1057,6 +1057,7 @@ impl ChatWindow {
                     && self.active_session.as_deref() == Some(chat.as_str())
                 {
                     self.session_metrics.accumulate(&metrics);
+                    self.record_turn_stats(&metrics);
                     self.last_turn_metrics = Some(metrics);
                     cx.notify();
                 }
