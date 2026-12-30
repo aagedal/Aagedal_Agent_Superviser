@@ -1,11 +1,13 @@
 //! Pure-Rust document reading (PDF, DOCX, PPTX, XLSX/ODS, CSV with exact page/slide/sheet
 //! citations and embedded image extraction), image metadata inspection (technical, EXIF, IPTC,
-//! XMP), structured presentation decks, 16:9 vector PDF export, and DOCX export.
+//! XMP), structured presentation decks, 16:9 vector PDF export, DOCX export, and sanitized HTML
+//! previews of office documents.
 
 pub mod deck;
 pub mod docx_export;
 pub mod image_meta;
 pub mod pdf_export;
+pub mod preview;
 pub mod reader;
 pub mod types;
 
@@ -24,6 +26,11 @@ pub use image_meta::{
     is_supported_image_file, transcode_image_to_png,
 };
 pub use pdf_export::{export_deck_to_pdf, export_deck_to_pdf_with_base};
+pub use preview::{
+    DocumentPreview, PREVIEW_PAGE_CSP, PREVIEWABLE_DOCUMENT_EXTENSIONS, PreviewFormat,
+    is_previewable_document, preview_page_html, render_document_preview,
+    render_document_preview_cached,
+};
 pub use reader::{
     SUPPORTED_DOCUMENT_EXTENSIONS, detect_document_kind, extract_document_image, inspect_document,
     is_supported_document_file, read_document, search_document,
