@@ -3442,9 +3442,13 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let app = self.backend.app.clone();
+        // The kind toggle picks where a *new* folder goes; an existing folder's own location and
+        // contents say more about it (a `~/Documents` folder wants Desk, a repository wants Build).
+        let kind = superviser_core::project::suggested_kind_for_folder(&folder)
+            .unwrap_or(self.new_project_kind);
         match app.project_for_folder_with_kind_and_isolation(
             &folder,
-            self.new_project_kind,
+            kind,
             Some(self.new_project_isolation),
         ) {
             Ok(project) => {
