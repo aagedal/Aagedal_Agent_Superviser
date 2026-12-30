@@ -838,7 +838,7 @@ impl ChatWindow {
         push_action(
             "Open Learn",
             Some("Interactive concept map & shell command explainer"),
-            Some("⌘⇧L"),
+            Some("⌘⌥L"),
             IconName::BookOpen,
             "learn docs concepts explain",
             PaletteAction::OpenLearn,

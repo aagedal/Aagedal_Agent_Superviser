@@ -707,7 +707,7 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),
         KeyBinding::new("cmd-shift-t", OpenAutomationsAction, None),
-        KeyBinding::new("cmd-shift-l", OpenLearnAction, None),
+        KeyBinding::new("cmd-alt-l", OpenLearnAction, None),
         // Chat window shortcuts (include `ChatWindow > Input` overrides where `Input` would shadow)
         KeyBinding::new("cmd-k", OpenCommandPalette, Some("ChatWindow")),
         KeyBinding::new("cmd-k", OpenCommandPalette, Some("ChatWindow > Input")),
