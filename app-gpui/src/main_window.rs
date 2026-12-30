@@ -544,6 +544,22 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Shows Chat and opens a prompt link there as a draft (never sent).
+    pub fn open_prompt_link(
+        &mut self,
+        link: Result<crate::prompt_link::PromptLink, crate::prompt_link::PromptLinkError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.secondary_nav = None;
+        self.show_server_model_popover = false;
+        self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
+            view.open_prompt_link(link, window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn open_chat_subscription(
         &mut self,
         provider: superviser_core::providers::SubscriptionProvider,
