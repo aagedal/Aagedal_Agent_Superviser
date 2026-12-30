@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use calamine::{Data, Reader, open_workbook_auto};
+use calamine::{Cell, Data, DataRef, Dimensions, Reader, Sheets, open_workbook_auto};
 
 use super::Converted;
 use super::html::escape_into;
@@ -269,6 +269,42 @@ pub(super) fn convert_workbook(path: &Path) -> anyhow::Result<Converted> {
         ));
     }
     for name in names.into_iter().take(MAX_PREVIEW_SHEETS) {
+        // XLSX/XLSB stream their cells: `worksheet_range` builds a dense grid sized by the
+        // sheet's extent, so a few-KB file with cells at A1 and ALL100000 would allocate GBs.
+        let streamed = match &mut wb {
+            Sheets::Xlsx(x) => Some(
+                x.worksheet_cells_reader(&name)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|mut r| {
+                        let dims = r.dimensions();
+                        stream_sheet(dims, || r.next_cell().map_err(anyhow::Error::from))
+                    }),
+            ),
+            Sheets::Xlsb(x) => Some(
+                x.worksheet_cells_reader(&name)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|mut r| {
+                        let dims = r.dimensions();
+                        stream_sheet(dims, || r.next_cell().map_err(anyhow::Error::from))
+                    }),
+            ),
+            _ => None,
+        };
+        if let Some(result) = streamed {
+            let Ok(grid) = result else {
+                continue;
+            };
+            sheets.push(SheetTable {
+                name,
+                first_row: grid.first_row,
+                first_col: grid.first_col,
+                rows: grid.rows,
+                total_rows: grid.total_rows,
+                total_cols: grid.total_cols,
+                letters: true,
+            });
+            continue;
+        }
         let Ok(range) = wb.worksheet_range(&name) else {
             continue;
         };
@@ -309,6 +345,87 @@ pub(super) fn convert_workbook(path: &Path) -> anyhow::Result<Converted> {
         unit_count: sheets.len(),
         notices,
         skipped_images: 0,
+    })
+}
+
+/// Upper bound on cells read from one streamed sheet, so a sheet of millions of cells outside the
+/// shown window still finishes quickly.
+const MAX_STREAMED_CELLS: usize = 2_000_000;
+
+/// The shown window of a streamed sheet plus its full extent.
+struct StreamedGrid {
+    first_row: usize,
+    first_col: usize,
+    rows: Vec<Vec<(String, Option<&'static str>)>>,
+    total_rows: usize,
+    total_cols: usize,
+}
+
+/// Fills at most `MAX_PREVIEW_ROWS` × `MAX_PREVIEW_COLS` cells from a row-ordered cell stream,
+/// allocating only the shown window however large the sheet is. The window starts at the first
+/// used row and column (like `Range::start`); a declared `<dimension>` only widens the totals,
+/// since it may be missing or wrong.
+fn stream_sheet<'a>(
+    dims: Dimensions,
+    mut next: impl FnMut() -> anyhow::Result<Option<Cell<DataRef<'a>>>>,
+) -> anyhow::Result<StreamedGrid> {
+    let blank = || cell_display(&Data::Empty);
+    // (row, col, value) for cells that may fall inside the window; rows arrive in order, so the
+    // first cell's row is the top row, while the leftmost column is only known at the end.
+    let mut kept: Vec<(usize, usize, (String, Option<&'static str>))> = Vec::new();
+    let mut top: Option<usize> = None;
+    let mut left = usize::MAX;
+    let (mut bottom, mut right) = (0usize, 0usize);
+    let mut visited = 0usize;
+    while let Some(cell) = next()? {
+        visited += 1;
+        if visited > MAX_STREAMED_CELLS {
+            break;
+        }
+        let (r, c) = cell.get_position();
+        let (r, c) = (r as usize, c as usize);
+        let first = *top.get_or_insert(r);
+        bottom = bottom.max(r);
+        right = right.max(c);
+        // Below the window: keep counting for the "of N rows" total, but store nothing.
+        if r >= first + MAX_PREVIEW_ROWS {
+            continue;
+        }
+        if c < left {
+            left = c;
+            kept.retain(|&(_, kc, _)| kc < left + MAX_PREVIEW_COLS);
+        }
+        if c < left + MAX_PREVIEW_COLS {
+            kept.push((r, c, cell_display(&Data::from(cell.get_value().clone()))));
+        }
+    }
+    let Some(top) = top else {
+        return Ok(StreamedGrid {
+            first_row: 0,
+            first_col: 0,
+            rows: Vec::new(),
+            total_rows: 0,
+            total_cols: 0,
+        });
+    };
+    let declared_end = (dims.end.0 as usize, dims.end.1 as usize);
+    let total_rows = bottom.max(declared_end.0).saturating_sub(top) + 1;
+    let total_cols = right.max(declared_end.1).saturating_sub(left) + 1;
+    let height = (bottom - top + 1).min(MAX_PREVIEW_ROWS);
+    let width = total_cols.min(MAX_PREVIEW_COLS);
+    let mut rows: Vec<Vec<(String, Option<&'static str>)>> =
+        (0..height).map(|_| (0..width).map(|_| blank()).collect()).collect();
+    for (r, c, value) in kept {
+        if let Some(slot) = rows.get_mut(r - top).and_then(|row| row.get_mut(c - left)) {
+            *slot = value;
+        }
+    }
+    Ok(StreamedGrid {
+        first_row: top,
+        first_col: left,
+        rows,
+        total_rows,
+        total_cols,
     })
 }
 
@@ -508,6 +625,42 @@ mod tests {
         assert!(out.contains("#sr-1:checked ~ .sheets #sh-1{display:block}"));
         assert!(out.contains("<th class=\"rh\">1</th><td class=\"num\">1</td><td>x</td>"));
         assert!(out.contains("<th>A</th><th>B</th>"));
+    }
+
+    #[test]
+    fn streamed_sparse_sheet_allocates_only_the_window() {
+        // A1 and ALL100000: a dense grid would be 10^8 cells (GBs); the window is 1000×60.
+        let cells = vec![
+            Cell::new((0, 0), DataRef::Float(1.0)),
+            Cell::new((0, 999), DataRef::Float(2.0)),
+            Cell::new((99_999, 999), DataRef::Float(3.0)),
+        ];
+        let mut it = cells.into_iter();
+        let dims = Dimensions { start: (0, 0), end: (0, 0) };
+        let grid = stream_sheet(dims, || Ok(it.next())).unwrap();
+        assert_eq!((grid.total_rows, grid.total_cols), (100_000, 1000));
+        assert_eq!((grid.first_row, grid.first_col), (0, 0));
+        assert_eq!(grid.rows.len(), MAX_PREVIEW_ROWS);
+        assert_eq!(grid.rows[0].len(), MAX_PREVIEW_COLS);
+        assert_eq!(grid.rows[0][0].0, "1");
+    }
+
+    #[test]
+    fn streamed_sheet_window_starts_at_leftmost_used_column() {
+        let cells = vec![
+            Cell::new((2, 70), DataRef::Float(1.0)),
+            Cell::new((3, 5), DataRef::Float(2.0)),
+            Cell::new((4, 6), DataRef::Float(3.0)),
+        ];
+        let mut it = cells.into_iter();
+        let dims = Dimensions { start: (0, 0), end: (0, 0) };
+        let grid = stream_sheet(dims, || Ok(it.next())).unwrap();
+        assert_eq!((grid.first_row, grid.first_col), (2, 5));
+        assert_eq!((grid.total_rows, grid.total_cols), (3, 66));
+        // Column 70 is past the 60-column window that now starts at column 5.
+        assert!(grid.rows[0].iter().all(|(v, _)| v.is_empty()));
+        assert_eq!(grid.rows[1][0].0, "2");
+        assert_eq!(grid.rows[2][1].0, "3");
     }
 
     #[test]

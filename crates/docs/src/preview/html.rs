@@ -108,11 +108,15 @@ pub(crate) fn toggle_on(val: Option<&str>) -> bool {
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Upper bound on all embedded images in one preview.
 const MAX_TOTAL_IMAGE_BYTES: usize = 40 * 1024 * 1024;
+/// Most distinct images read per preview, so thousands of tiny images can't cost minutes of
+/// reading and transcoding.
+const MAX_IMAGES_LOADED: usize = 400;
 
 /// Tracks the image byte budget for one preview and turns raw image bytes into `data:` URIs.
 #[derive(Debug, Default)]
 pub(crate) struct ImageBudget {
     used: usize,
+    loaded: usize,
     pub skipped: usize,
     cache: std::collections::HashMap<String, Option<String>>,
 }
@@ -164,6 +168,12 @@ impl ImageBudget {
         if let Some(hit) = self.cache.get(key) {
             return hit.clone();
         }
+        // Check the budget before reading: `load` may inflate and transcode up to 20 MB.
+        if self.used >= MAX_TOTAL_IMAGE_BYTES || self.loaded >= MAX_IMAGES_LOADED {
+            self.skipped += 1;
+            return None;
+        }
+        self.loaded += 1;
         let uri = match load() {
             Some(bytes) => self.data_uri(&bytes),
             None => {
