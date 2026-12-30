@@ -1665,7 +1665,7 @@
       "repo": "jesdga/Mistral-5-Nano-Basalt",
       "revision": "3a5683425369909fd2b9cb48fb8793567c6e156b",
       "name": "NemoChonk Nano 95B-A7B",
-      "description": "Basalt MXFP4 pack of Mistral 5 Nano 95B-A7B for NVIDIA Blackwell GPUs (sm_120/sm_121) — runs on 16 GB+ Blackwell GPUs with 64 GB+ RAM via hybrid expert offloading.",
+      "description": "Basalt MXFP4 pack of Mistral 5 Nano 95B-A7B for NVIDIA Blackwell GPUs (sm_120/sm_121) — runs on 16 GB+ Blackwell GPUs via hybrid expert offloading: fastest with 64 GB+ RAM, and from 32 GB RAM by reading overflow experts from disk.",
       "format": "basalt",
       "capability": 10,
       "active_params": 6.7,

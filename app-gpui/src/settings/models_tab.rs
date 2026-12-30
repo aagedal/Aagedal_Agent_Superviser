@@ -871,7 +871,14 @@ impl SettingsWindow {
                     )
                     .when_some(fit.as_ref(), |row, f| {
                         let has_discrete_gpu = self.backend.app.model_hardware().has_discrete_gpu();
-                        let mem_label = if f.ram_offload_bytes > 0 {
+                        let mem_label = if f.ram_offload_bytes > 0 && f.ssd_offload_bytes > 0 {
+                            format!(
+                                "~{} VRAM + {} RAM + {} SSD",
+                                gib(f.required),
+                                gib(f.ram_offload_bytes),
+                                gib(f.ssd_offload_bytes)
+                            )
+                        } else if f.ram_offload_bytes > 0 {
                             format!("~{} VRAM + {} RAM", gib(f.required), gib(f.ram_offload_bytes))
                         } else if f.ssd_offload_bytes > 0 {
                             format!("~{} RAM + {} SSD", gib(f.required), gib(f.ssd_offload_bytes))
