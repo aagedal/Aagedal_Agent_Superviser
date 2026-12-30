@@ -87,9 +87,10 @@ pub enum TurnAlertKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnNotifications {
+    /// The default: notifications can show command text on the lock screen, so they're opt-in.
+    #[default]
     Off,
     /// Approvals, questions and failures; finished turns stay quiet.
-    #[default]
     NeedsYou,
     /// Also when a turn finishes.
     AlsoFinished,
@@ -235,7 +236,7 @@ mod tests {
     #[test]
     fn turn_notification_levels_pick_which_events_alert() {
         use TurnAlertKind::*;
-        assert_eq!(TurnNotifications::default(), TurnNotifications::NeedsYou);
+        assert_eq!(TurnNotifications::default(), TurnNotifications::Off);
         for kind in [Approval, Question, Failed, Finished] {
             assert!(!TurnNotifications::Off.allows(kind));
             assert!(TurnNotifications::AlsoFinished.allows(kind));

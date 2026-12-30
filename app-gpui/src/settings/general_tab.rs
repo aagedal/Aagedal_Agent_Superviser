@@ -391,7 +391,9 @@ impl SettingsWindow {
         use superviser_backend::notify::TurnNotifications;
         let current = self.backend.app.turn_notifications();
         let what = match current {
-            TurnNotifications::Off => "No notifications for chat turns.",
+            TurnNotifications::Off => {
+                "Off. Turn on to hear about approvals, questions and failures while you're away."
+            }
             TurnNotifications::NeedsYou => {
                 "Approvals, questions and failures. Finished turns stay quiet."
             }
@@ -400,7 +402,9 @@ impl SettingsWindow {
         let description = if current == TurnNotifications::Off {
             what.to_string()
         } else {
-            format!("{what} Never for the chat you're looking at.")
+            format!(
+                "{what} Never for the chat you're looking at. Approvals show the command, also on the lock screen."
+            )
         };
         kit::row(
             "Turn notifications",

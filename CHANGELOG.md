@@ -6,7 +6,7 @@ All notable changes to **Agent Superviser** are documented in this file.
 
 ### Memory, Notifications & Updates (T3 Code Nightly–inspired)
 - **Low-memory alert that names what is using RAM**: When macOS reports memory pressure, Chat shows "Your Mac is low on memory. Superviser is using X GB." with the four largest items (model servers, the judge, ACP harnesses, other sidecars and the app itself) measured by physical footprint, with **Unload** for models and **Stop** for harnesses. Dismissing hides it until pressure returns to normal and rises again; the tray lists **Unload** items while pressure lasts. The pressure level is now read with `sysctlbyname` instead of spawning `sysctl`, which may fail under pressure. `SUPERVISER_FAKE_MEMORY_PRESSURE=2|4` forces a level for testing.
-- **Turn notifications**: Settings → General → Notifications → **Turn notifications**: Off, **When needed** (default: approvals, questions and failures) or **Also finished**. Threads on screen in the focused window stay quiet, and each thread gets at most one notification per kind until you view it.
+- **Turn notifications**: Settings → General → Notifications → **Turn notifications**: **Off** (default), **When needed** (approvals, questions and failures) or **Also finished**. Off by default because approval notifications show the command, including on the lock screen. Threads on screen in the focused window stay quiet, and each thread gets at most one notification per kind until you view it.
 - **Background update download**: With automatic updates on, an available update is downloaded and verified in the background (only when there is enough free disk space), then About and the tray offer **Restart to update**. The app never restarts by itself.
 
 ### Chat & Composer

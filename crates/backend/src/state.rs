@@ -609,7 +609,7 @@ pub struct Settings {
     /// Default maximum automatic fix attempts per watched PR before pausing.
     #[serde(default = "default_pr_max_fix_attempts")]
     pub pr_watch_default_max_fix_attempts: u32,
-    /// Which chat turn events raise a desktop notification (default: only when a thread needs you).
+    /// Which chat turn events raise a desktop notification (default: off).
     #[serde(default)]
     pub turn_notifications: crate::notify::TurnNotifications,
     /// Opt-in OS desktop notifications for watched PR events (CI failures, passes, merges).
