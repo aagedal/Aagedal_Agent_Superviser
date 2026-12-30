@@ -335,7 +335,10 @@ fn extract_and_promote_kiwix(
 ) -> anyhow::Result<KiwixRuntimeInfo> {
     let unpacked = stage.join("unpacked");
     std::fs::create_dir_all(&unpacked)?;
-    let out = std::process::Command::new("tar")
+    // Prefer the system tar over a PATH lookup, like the other installers, so a `tar` earlier
+    // on PATH can't run in its place.
+    let tar_bin = if Path::new("/usr/bin/tar").is_file() { "/usr/bin/tar" } else { "tar" };
+    let out = std::process::Command::new(tar_bin)
         .arg("-xzf")
         .arg(archive_path)
         .arg("-C")

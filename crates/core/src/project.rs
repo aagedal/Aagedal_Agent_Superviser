@@ -1150,13 +1150,20 @@ pub fn ensure_git_exclude_meetings(project_root: &Path) -> anyhow::Result<bool> 
         updated.push('\n');
     }
     updated.push_str("# Agent Superviser local meeting recordings & transcripts\nmeetings/\n");
-    static EXCLUDE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = EXCLUDE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Random name + `create_new` so a pre-planted file or symlink at the temp path is never
+    // followed or overwritten (`std::fs::write` follows symlinks).
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("generating temp file name: {e}"))?;
     let tmp = info_dir.join(format!(
-        ".exclude.superviser.{}.{seq}.tmp",
-        std::process::id()
+        ".exclude.superviser.{}.{}.tmp",
+        std::process::id(),
+        hex::encode(nonce)
     ));
-    if let Err(err) = std::fs::write(&tmp, updated) {
+    let write_tmp = || -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        std::io::Write::write_all(&mut file, updated.as_bytes())
+    };
+    if let Err(err) = write_tmp() {
         let _ = std::fs::remove_file(&tmp);
         return Err(err.into());
     }
