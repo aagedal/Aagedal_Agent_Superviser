@@ -269,6 +269,9 @@ impl SettingsWindow {
                         card.children(servers.iter().enumerate().map(|(i, srv)| {
                             let name_toggle = srv.name.clone();
                             let name_remove = srv.name.clone();
+                            let name_confirm = srv.name.clone();
+                            let confirming_remove =
+                                self.confirm_remove_mcp.as_deref() == Some(srv.name.as_str());
                             let srv_enabled = srv.enabled;
                             let effective_on = mcp_enabled && srv_enabled;
                             h_flex()
@@ -363,12 +366,27 @@ impl SettingsWindow {
                                                 ),
                                         ),
                                 )
-                                .child(
-                                    Button::new(("global-mcp-row-del", i))
+                                .when(!confirming_remove, |row| {
+                                    row.child(
+                                        Button::new(("global-mcp-row-del", i))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Remove")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_remove_mcp =
+                                                    Some(name_confirm.clone());
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(confirming_remove, |row| {
+                                    row.child(
+                                    Button::new(("global-mcp-row-del-yes", i))
                                         .xsmall()
-                                        .ghost()
-                                        .label("Remove")
+                                        .danger()
+                                        .label("Confirm remove")
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_remove_mcp = None;
                                             match superviser_backend::remove_global_mcp_server(
                                                 &this.backend.app,
                                                 &name_remove,
@@ -388,7 +406,18 @@ impl SettingsWindow {
                                                 }
                                             }
                                         })),
-                                )
+                                    )
+                                    .child(
+                                        Button::new(("global-mcp-row-del-no", i))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_remove_mcp = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                         }))
                     }),
             )

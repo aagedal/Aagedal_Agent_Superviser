@@ -531,6 +531,8 @@ pub struct SettingsWindow {
     knowledge_auto_checked: bool,
     confirm_delete_knowledge: Option<String>,
     confirm_delete_pack: Option<String>,
+    confirm_remove_feed: Option<String>,
+    confirm_remove_mcp: Option<String>,
     confirm_clean_old_knowledge: Option<String>,
     confirm_delete_knowledge_snapshot: Option<(String, String)>,
     pending_knowledge_swap: Option<knowledge_tab::PendingDeleteFirstUpdate>,
@@ -1254,6 +1256,8 @@ impl SettingsWindow {
             knowledge_auto_checked: false,
             confirm_delete_knowledge: None,
             confirm_delete_pack: None,
+            confirm_remove_feed: None,
+            confirm_remove_mcp: None,
             confirm_clean_old_knowledge: None,
             confirm_delete_knowledge_snapshot: None,
             pending_knowledge_swap: None,
@@ -2936,6 +2940,9 @@ impl SettingsWindow {
             || self.confirm_delete_speech_model.take().is_some()
             || self.confirm_delete_knowledge.take().is_some()
             || self.confirm_delete_pack.take().is_some()
+            || self.confirm_remove_feed.take().is_some()
+            || self.confirm_remove_mcp.take().is_some()
+            || std::mem::take(&mut self.confirm_clear_speech_vocab)
             || self.confirm_clean_old_knowledge.take().is_some()
             || self.confirm_delete_knowledge_snapshot.take().is_some()
             || self.pending_knowledge_swap.take().is_some()
