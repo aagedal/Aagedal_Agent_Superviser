@@ -28,6 +28,7 @@ mod search;
 mod skills_tab;
 mod speech_tab;
 mod status_tab;
+mod storage_section;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -531,6 +532,8 @@ pub struct SettingsWindow {
     launch_at_login_saving: bool,
     /// General → "More appearance options" is unfolded.
     general_more_appearance_open: bool,
+    /// General → Storage: chat storage size and "Clean up now" progress.
+    storage: storage_section::StorageState,
     /// Safety → "Advanced: external harnesses" is unfolded.
     safety_advanced_open: bool,
     /// Models → Engine & roles → "Advanced" is unfolded.
@@ -1285,6 +1288,7 @@ impl SettingsWindow {
             launch_at_login: initial_launch_at_login,
             launch_at_login_saving: false,
             general_more_appearance_open: false,
+            storage: Default::default(),
             safety_advanced_open: false,
             speech_advanced_open: false,
             engine_advanced_open: false,

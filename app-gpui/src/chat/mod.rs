@@ -8026,6 +8026,11 @@ impl Drop for RenderPerfGuard {
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut _perf_guard = RenderPerfGuard::start(self.blocks.len(), self.busy);
+        // The open chat is never rewritten by "Delete old tool-call output".
+        superviser_backend::tool_output_retention::note_open_chat(
+            cx.entity_id().as_u64(),
+            self.active_session.as_deref(),
+        );
         if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
             self.sync_scroll_state();
         }
