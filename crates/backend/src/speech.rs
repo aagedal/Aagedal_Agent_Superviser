@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use entropy::{ApprovalPolicy, OutputCallback, ToolProvider};
@@ -1639,6 +1639,12 @@ impl SpeechManager {
             let stt_handle = std::thread::Builder::new()
                 .name("superviser-meeting-stt".into())
                 .spawn(move || {
+                    // Rewriting the whole Markdown file is O(transcript), so doing it per chunk
+                    // makes a long meeting O(n²) in disk writes. The UI reads segments from
+                    // `stt_shared`, not this file, so rewrite at most every few seconds; the
+                    // final write after the loop always runs, so nothing is lost at the end.
+                    const LIVE_REWRITE_INTERVAL: Duration = Duration::from_secs(5);
+                    let mut last_rewrite: Option<Instant> = None;
                     while let Ok((channel, samples)) = stt_rx.recv() {
                         if stt_discard.load(Ordering::Relaxed) {
                             return;
@@ -1666,23 +1672,27 @@ impl SpeechManager {
                                     return;
                                 }
                                 let _wl = stt_write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                                let (title, notes, all_segs) = {
+                                let rewrite_due = last_rewrite.is_none_or(|t| t.elapsed() >= LIVE_REWRITE_INTERVAL);
+                                let snapshot = {
                                     let mut st = stt_shared.lock().unwrap_or_else(|e| e.into_inner());
                                     st.segments.extend(new_segs);
                                     st.segments
                                         .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-                                    (st.title.clone(), st.notes.clone(), st.segments.clone())
+                                    rewrite_due.then(|| (st.title.clone(), st.notes.clone(), st.segments.clone()))
                                 };
-                                let _ = write_live_meeting_markdown(
-                                    &stt_transcript_path,
-                                    &title,
-                                    &stt_lang,
-                                    &stt_model_name,
-                                    effective_source,
-                                    stt_audio_filename.as_deref(),
-                                    &notes,
-                                    &all_segs,
-                                );
+                                if let Some((title, notes, all_segs)) = snapshot {
+                                    last_rewrite = Some(Instant::now());
+                                    let _ = write_live_meeting_markdown(
+                                        &stt_transcript_path,
+                                        &title,
+                                        &stt_lang,
+                                        &stt_model_name,
+                                        effective_source,
+                                        stt_audio_filename.as_deref(),
+                                        &notes,
+                                        &all_segs,
+                                    );
+                                }
                                 stt_bus.emit(AppEvent::Speech);
                             }
                             Ok(_) => {}

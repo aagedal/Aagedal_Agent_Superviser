@@ -1987,20 +1987,15 @@ impl Engine {
         if pid != 0 {
             #[cfg(unix)]
             {
-                let pgid = format!("-{pid}");
-                let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
+                use superviser_core::runtime::{SIGKILL, SIGTERM, signal_group};
+                signal_group(pid, SIGTERM);
                 // Escalate to SIGKILL asynchronously if any process in the child process group
                 // ignores SIGTERM. Checking `kill -0 -<pid>` checks the whole process group (not
                 // just the group leader, which may exit cleanly while grandchildren stay alive);
                 // POSIX guarantees `pid` is not recycled as a PGID while any member remains.
                 std::thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_millis(1500);
-                    let group_alive = || {
-                        std::process::Command::new("/bin/kill")
-                            .args(["-0", &pgid])
-                            .status()
-                            .is_ok_and(|s| s.success())
-                    };
+                    let group_alive = || signal_group(pid, 0);
                     while Instant::now() < deadline {
                         if !group_alive() {
                             return;
@@ -2008,7 +2003,7 @@ impl Engine {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     if group_alive() {
-                        let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
+                        signal_group(pid, SIGKILL);
                     }
                 });
             }

@@ -351,15 +351,11 @@ fn kill_process_tree(pid: Option<u32>) {
     if let Some(p) = pid
         && p != 0
     {
-        let pgid = format!("-{p}");
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-TERM", &pgid])
-            .status();
+        use superviser_core::runtime::{SIGKILL, SIGTERM, signal_group};
+        signal_group(p, SIGTERM);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", &pgid])
-                .status();
+            signal_group(p, SIGKILL);
         });
     }
     #[cfg(target_os = "windows")]

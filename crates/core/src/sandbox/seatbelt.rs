@@ -534,15 +534,20 @@ impl Policy {
         }
     }
 
-    /// The Seatbelt profile.
-    pub fn profile(&self) -> String {
+    /// The Seatbelt profile. Fails if any path or regex holds a newline, carriage return or NUL:
+    /// SBPL strings can't carry them, and dropping them would silently turn a rule into one for
+    /// a different path (a deny that no longer applies).
+    pub fn profile(&self) -> anyhow::Result<String> {
+        let unrepresentable: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
         let sbpl_escape = |s: &str| {
             let mut out = String::with_capacity(s.len());
             for ch in s.chars() {
                 match ch {
                     '\\' => out.push_str("\\\\"),
                     '"' => out.push_str("\\\""),
-                    '\n' | '\r' | '\0' => {}
+                    '\n' | '\r' | '\0' => {
+                        unrepresentable.borrow_mut().get_or_insert_with(|| s.to_string());
+                    }
                     other => out.push(other),
                 }
             }
@@ -738,7 +743,10 @@ impl Policy {
                 sbpl_escape(&mdns_var_re),
             ));
         }
-        out
+        if let Some(bad) = unrepresentable.into_inner() {
+            anyhow::bail!("can't build the sandbox profile: path contains a newline or NUL character: {bad:?}");
+        }
+        Ok(out)
     }
 }
 
@@ -959,7 +967,7 @@ fn write_project_profile_inner(
         policy.deny_write_after_hidden(root, rels);
     }
     let profile = paths.data.join("sandbox").join(format!("{stem}.sb"));
-    write_private(&profile, policy.profile().as_bytes())?;
+    write_private(&profile, policy.profile()?.as_bytes())?;
     Ok(profile)
 }
 
@@ -1013,7 +1021,7 @@ pub fn write_subscription_harness_profile(
     policy.allow_keychain_mach = allow_keychain_mach;
     // Allow `/usr/bin/security` only when the provider genuinely requires macOS Keychain for OAuth.
     let profile_text = if allow_keychain_mach {
-        let mut text = policy.profile();
+        let mut text = policy.profile()?;
         // When Keychain Mach access is enabled for OAuth, also keep Keychain DB files readable
         // for the provider's own `Security.framework` / `security` calls.
         if let Some(ref h) = home {
@@ -1025,7 +1033,7 @@ pub fn write_subscription_harness_profile(
         }
         text
     } else {
-        policy.profile()
+        policy.profile()?
     };
     let profile = paths.data.join("sandbox").join(format!("{stem}.sb"));
     write_private(&profile, profile_text.as_bytes())?;
@@ -1570,7 +1578,7 @@ mod tests {
     fn profile_shape() {
         let mut policy = Policy::for_home(Path::new("/Users/a/code/app"), Path::new("/Users/a"), Path::new("/private/var/folders/xy/abc"), Network::LocalOnly);
         policy.write_also([PathBuf::from("/Users/a/code/docs")]);
-        let profile = policy.profile();
+        let profile = policy.profile().unwrap();
         assert!(profile.contains("(subpath \"/Users/a/code/app\")"));
         assert!(profile.contains("(subpath \"/Users/a/code/app/.git/commondir\")"));
         assert!(profile.contains("(literal \"/Users/a/code/app/.git/info\")"));
@@ -1585,14 +1593,14 @@ mod tests {
         assert!(profile.contains("(deny network-inbound (local ip \"*:*\"))"));
         // Hidden paths come after the writable ones, so they win.
         assert!(profile.find("(deny file-read* file-write*").unwrap() > profile.find("(allow file-write*").unwrap());
-        assert!(!Policy::for_home(Path::new("/p"), Path::new("/h"), Path::new("/t"), Network::Internet).profile().contains("remote ip"));
+        assert!(!Policy::for_home(Path::new("/p"), Path::new("/h"), Path::new("/t"), Network::Internet).profile().unwrap().contains("remote ip"));
     }
 
     #[test]
     fn saved_conversations_are_hidden_though_caches_are_writable() {
         let paths = Paths::at("/nonexistent/state");
         let policy = Policy::new(Path::new("/nonexistent/app"), &paths, Network::Internet).unwrap();
-        let profile = policy.profile();
+        let profile = policy.profile().unwrap();
         let hidden = profile.find("(deny file-read* file-write*").unwrap();
         let cache = profile.rfind(&format!("(subpath \"{}\")", paths.cache.display())).expect("the cache folder in the profile");
         assert!(cache > hidden, "{profile}");
@@ -1602,9 +1610,16 @@ mod tests {
     }
 
     #[test]
+    fn newline_in_path_is_refused_not_stripped() {
+        let policy = Policy::for_home(Path::new("/Users/a/x\n/secret"), Path::new("/Users/a"), Path::new("/t"), Network::Internet);
+        let err = policy.profile().unwrap_err().to_string();
+        assert!(err.contains("newline"), "{err}");
+    }
+
+    #[test]
     fn quotes_in_paths() {
         let policy = Policy::for_home(Path::new("/Users/a/my \"odd\" app"), Path::new("/Users/a"), Path::new("/t"), Network::Internet);
-        assert!(policy.profile().contains(r#"(subpath "/Users/a/my \"odd\" app")"#));
+        assert!(policy.profile().unwrap().contains(r#"(subpath "/Users/a/my \"odd\" app")"#));
         let command = command(Path::new("/x/my 'p'.sb"), Path::new("/bin/opencode"), Some(r#"{"a":"it's"}"#));
         assert!(command.contains(r#"-f '/x/my '\''p'\''.sb'"#), "{command}");
         assert!(command.contains(r#"OPENCODE_CONFIG_CONTENT='{"a":"it'\''s"}'"#), "{command}");
@@ -1615,7 +1630,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn run(policy: &Policy, script: &str) -> String {
         let profile = policy.temp_root.join("test.sb");
-        std::fs::write(&profile, policy.profile()).unwrap();
+        std::fs::write(&profile, policy.profile().unwrap()).unwrap();
         let out = std::process::Command::new("/usr/bin/sandbox-exec")
             .arg("-f")
             .arg(&profile)
@@ -1754,7 +1769,7 @@ mod tests {
     fn allow_common_dirs_controls_cache_and_config_writes_while_protecting_harness_configs() {
         let home = Path::new("/Users/a");
         let strict = Policy::for_home_with_options(Path::new("/Users/a/code/app"), home, Path::new("/private/tmp"), Network::LocalOnly, false);
-        let strict_profile = strict.profile();
+        let strict_profile = strict.profile().unwrap();
         let strict_write_section = &strict_profile
             [strict_profile.find("(allow file-write*").unwrap()..strict_profile.find(";; Harness config directories remain read-only.").unwrap()];
         assert!(!strict_write_section.contains("\"/Users/a/.npm/_cacache\""));
@@ -1766,7 +1781,7 @@ mod tests {
         assert!(strict_profile.contains("(deny process-info*)\n(allow process-info* (target same-sandbox))"));
 
         let common = Policy::for_home_with_options(Path::new("/Users/a/code/app"), home, Path::new("/private/tmp"), Network::LocalOnly, true);
-        let common_profile = common.profile();
+        let common_profile = common.profile().unwrap();
         let allow_pos = common_profile.find("(allow file-write*").unwrap();
         let deny_write_pos = common_profile.find(";; Harness config directories remain read-only.").unwrap();
         let hidden_pos = common_profile.find(";; Credentials, other agents' sessions").unwrap();
@@ -1872,7 +1887,7 @@ mod tests {
             Path::new("/tmp/as-501/as-deadbeef1234.sock"),
             Path::new("/Users/a/very/long/app/data"),
         );
-        let profile = policy.profile();
+        let profile = policy.profile().unwrap();
         assert!(profile.contains("(subpath \"/private/tmp/as-501\")"), "{profile}");
         assert!(profile.contains("(regex #\"^/private/tmp/[Aa][Ss]-501(/.*)?$\")"), "{profile}");
         assert!(
@@ -1890,7 +1905,7 @@ mod tests {
             Path::new("/private/var/folders/xx/T/as-deadbeef1234.sock"),
             Path::new("/Users/a/very/long/app/data"),
         );
-        let tmpdir_profile = tmpdir_policy.profile();
+        let tmpdir_profile = tmpdir_policy.profile().unwrap();
         assert!(!tmpdir_profile.contains("(deny file-read* file-write*\n  (subpath \"/private/var/folders/xx/T\")"));
         assert!(
             tmpdir_profile.contains("^/private/var/folders/xx/T/[Aa][Ss]-"),
@@ -1909,7 +1924,7 @@ mod tests {
         let claude_dir = PathBuf::from("/Users/a/Library/Application Support/me.aagedal.AgentSuperviser/sandbox/claude-proj");
         policy.writable_after_hidden.push(claude_dir.clone());
         policy.deny_write_after_hidden(&claude_dir, &["settings.json", "settings.local.json"]);
-        let profile = policy.profile();
+        let profile = policy.profile().unwrap();
         let allow_pos = profile
             .find("(allow file-read* file-write*\n  (subpath \"/Users/a/Library/Application Support/me.aagedal.AgentSuperviser/sandbox/claude-proj\")")
             .expect("expected writable_after_hidden rule");
@@ -1948,7 +1963,7 @@ mod tests {
             Path::new("/Users/a/code/app"),
             &["tests/".into(), ".github/workflows/".into()],
         );
-        let profile = policy.profile();
+        let profile = policy.profile().unwrap();
         let hidden_block_pos = profile
             .find("(deny file-read* file-write*")
             .expect("expected hidden block");
@@ -1984,7 +1999,7 @@ mod tests {
             Network::LocalOnly,
         );
         policy.protect_rex_server_env("unix:///tmp/rex-user.sock");
-        let profile = policy.profile();
+        let profile = policy.profile().unwrap();
         assert!(profile.contains("/Users/a/.config/rex"), "expected ~/.config/rex hidden:\n{profile}");
         assert!(profile.contains("/Users/a/.local/state/rex"), "expected ~/.local/state/rex hidden:\n{profile}");
         assert!(

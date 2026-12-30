@@ -1112,6 +1112,8 @@ pub fn estimate_prompt_context_breakdown(
                     secret_env_vars: Vec::new(),
                     direct_secrets: Vec::new(),
                     max_depth: entropy_cfg.subagent.max_depth.unwrap_or(1),
+                    spend: None,
+                    hooks: None,
                 },
                 lsp: None,
                 session: None,
@@ -1140,6 +1142,7 @@ pub fn estimate_prompt_context_breakdown(
         guardian_endpoint: None,
         persistent: false,
         max_steps: MAX_STEPS,
+        spend: None,
     };
     let tool_defs = turn_cfg.tool_definitions();
     let tool_count = tool_defs.len();
@@ -4794,7 +4797,7 @@ async fn run_project_turn(
     // weaker Seatbelt profile that omits Superviser's app-secret, Keychain, browser, and
     // LaunchServices/Docker protections. Worktree file edits still work safely inside the
     // ephemeral worktree without downgrading shell isolation.
-    let subagent_caps = SubagentCapabilities {
+    let mut subagent_caps = SubagentCapabilities {
         runner: runner_for_subagents,
         sandbox: SandboxMode::Off,
         sandbox_writable_paths: Vec::new(),
@@ -4805,32 +4808,16 @@ async fn run_project_turn(
         secret_env_vars: extra_secret_vars,
         direct_secrets: extra_direct_secrets,
         max_depth: entropy_cfg.subagent.max_depth.unwrap_or(1),
+        // Superviser runs local models and has no spending cap.
+        spend: None,
+        // Set from the parent's hooks below, once they're built, so `post-tool` redaction
+        // (`rewrite = true`) hooks also cover sub-agent tool results.
+        hooks: None,
     };
 
     let swarm_board: Option<Arc<SwarmBoard>> =
         (extra_tools_active && effective_toolset.board && !options.plan_mode)
             .then(|| session.swarm_board());
-
-    let subagents: Option<Arc<dyn SubagentHandler>> =
-        (allow_subagents && extra_tools_active && effective_toolset.subagent).then(|| {
-            Arc::new(BackendSubagentHandler {
-                app: app.clone(),
-                project: project.clone(),
-                parent_model_alias: model_alias.to_string(),
-                folders: ws_folders.clone(),
-                subagent_cfg: entropy_cfg.subagent.clone(),
-                parent_first_step_effort: entropy_cfg.first_step_effort,
-                parent_reasoning_summary: entropy_cfg.reasoning_summary,
-                parent_verbosity: entropy_cfg.verbosity,
-                parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
-                parent_request_overrides: entropy_cfg.top_level_request_overrides(),
-                capabilities: subagent_caps,
-                lsp: lsp.clone(),
-                session: Some(Arc::clone(&session)),
-                swarm_enabled: effective_toolset.swarm && !options.plan_mode,
-                board: swarm_board.clone(),
-            }) as Arc<dyn SubagentHandler>
-        });
 
     // Superviser's own project approval policy remains authoritative even in minimal_context mode.
     let approvals = match project.approvals {
@@ -4858,12 +4845,37 @@ async fn run_project_turn(
                 tools: Vec::new(),
                 timeout_secs: Some(120),
                 enabled: true,
+                rewrite: false,
+                on_failure: Default::default(),
             });
         }
         if !combined_hooks.is_empty() {
             hooks = Some(HookRunner::new(combined_hooks, extra_runner));
         }
     }
+
+    subagent_caps.hooks = hooks.clone();
+    let subagents: Option<Arc<dyn SubagentHandler>> =
+        (allow_subagents && extra_tools_active && effective_toolset.subagent).then(|| {
+            Arc::new(BackendSubagentHandler {
+                app: app.clone(),
+                project: project.clone(),
+                parent_model_alias: model_alias.to_string(),
+                folders: ws_folders.clone(),
+                subagent_cfg: entropy_cfg.subagent.clone(),
+                parent_first_step_effort: entropy_cfg.first_step_effort,
+                parent_reasoning_summary: entropy_cfg.reasoning_summary,
+                parent_verbosity: entropy_cfg.verbosity,
+                parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
+                parent_request_overrides: entropy_cfg.top_level_request_overrides(),
+                capabilities: subagent_caps,
+                lsp: lsp.clone(),
+                session: Some(Arc::clone(&session)),
+                swarm_enabled: effective_toolset.swarm && !options.plan_mode,
+                board: swarm_board.clone(),
+            }) as Arc<dyn SubagentHandler>
+        });
+
 
     // Entropy v0.19.0 opt-in built-in tool providers (`git_read`, `memory`, `board`).
     if extra_tools_active && effective_toolset.git_read {
@@ -5271,6 +5283,7 @@ async fn run_project_turn(
         guardian_endpoint: None,
         persistent: false,
         max_steps: MAX_STEPS,
+        spend: None,
     };
     let turn_start_len = chat.messages.len();
     let initial_goal = chat.goal.clone();
@@ -7210,6 +7223,9 @@ pub async fn run_fresh_review(
         secret_env_vars: collect_config_secret_env_vars(&entropy_cfg),
         direct_secrets: review_direct_secrets,
         max_depth: 1,
+        spend: None,
+        // No command runner here, so there's nothing to run hooks with.
+        hooks: None,
     };
 
     let report = run_subagent_loop_with_capabilities(

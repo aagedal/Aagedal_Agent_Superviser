@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -344,16 +344,43 @@ fn is_non_public_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_non_public_v4(v4);
     }
+    if let Some(v4) = embedded_v4(ip) {
+        return is_non_public_v4(v4);
+    }
     let segs = ip.segments();
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // 2001::/32 Teredo (tunnels to an embedded IPv4 server/client)
+        || (segs[0] == 0x2001 && segs[1] == 0)
+        // 2001:db8::/32 Documentation
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
         // fc00::/7 Unique Local Address
         || (segs[0] & 0xfe00) == 0xfc00
         // fe80::/10 Link-local unicast
         || (segs[0] & 0xffc0) == 0xfe80
         // fec0::/10 Site-local (deprecated)
         || (segs[0] & 0xffc0) == 0xfec0
+}
+
+/// The IPv4 address a translation/tunnel IPv6 address leads to, so it can be checked like a
+/// plain IPv4 one: NAT64 `64:ff9b::/96` and `64:ff9b:1::/48` (on DNS64 networks these reach
+/// the embedded IPv4 host, private ranges included), 6to4 `2002::/16`, and the deprecated
+/// IPv4-compatible `::a.b.c.d` form.
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = ip.segments();
+    let low = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) {
+        return Some(low(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return Some(low(s[1], s[2]));
+    }
+    // `::a.b.c.d` (excluding `::` and `::1`, which the caller classifies itself).
+    if s[..6] == [0; 6] && (s[6] != 0 || s[7] > 1) {
+        return Some(low(s[6], s[7]));
+    }
+    None
 }
 
 struct EgressState {
@@ -413,14 +440,37 @@ impl EgressServer {
     /// VMs running on the host-only network can reach it through a forwarded socket.
     #[cfg(unix)]
     pub fn start_unix(&self, path: &std::path::Path) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        // Same hardening as `GuardServer::listen_unix` (the two sockets share a parent).
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
         }
-        let _ = std::fs::remove_file(path);
+        if let Some(parent) = path.parent() {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "egress socket parent is not a real directory",
+                    ));
+                }
+                let euid = unsafe { geteuid() };
+                if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "egress socket parent must be owned by the current user and private (mode 0700)",
+                    ));
+                }
+            } else {
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        // Only clear a socket left by an earlier run, never some other file at that path.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())) {
+            std::fs::remove_file(path)?;
+        }
         let listener = tokio::net::UnixListener::bind(path)?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         let (tx, mut rx) = oneshot::channel::<()>();
         let accept_state = self.state.clone();
         tokio::spawn(async move {
@@ -488,8 +538,11 @@ async fn read_http_head<S: AsyncRead + Unpin>(
     let mut lines = Vec::new();
     let mut total = 0usize;
     loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut line))
+        // Cap the read itself (not just the finished line) so one endless line can't buffer
+        // unbounded memory: at most one byte past the budget is read, which trips the check.
+        let budget = (MAX_HEADER_BYTES - total + 1) as u64;
+        let mut raw = Vec::new();
+        let n = tokio::time::timeout(HEADER_READ_TIMEOUT, (&mut *reader).take(budget).read_until(b'\n', &mut raw))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy header read timed out"))??;
         if n == 0 {
@@ -502,7 +555,14 @@ async fn read_http_head<S: AsyncRead + Unpin>(
                 "proxy request headers too large",
             ));
         }
+        let line = String::from_utf8(raw)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "proxy request headers are not UTF-8"))?;
         let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        // A bare CR inside a line is a header boundary to some upstream parsers but not to us,
+        // which would let a client smuggle headers past what the proxy rewrites.
+        if trimmed.contains('\r') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bare CR in proxy request header"));
+        }
         if trimmed.is_empty() {
             break;
         }
@@ -801,26 +861,24 @@ where
 
     // Reconstruct origin-form request, stripping proxy-specific headers and forcing close.
     let mut req_buf = format!("{method} {path} {version}\r\n");
-    let mut has_host = false;
+    // The client's own `Host:` is always dropped and replaced with the host the policy checked:
+    // forwarding it would let `GET http://allowed.example/` with `Host: blocked.example` reach
+    // the blocked site through a shared CDN front that routes on the header.
     for hdr in &lines[1..] {
         if let Some((k, _)) = hdr.split_once(':') {
             let lower = k.trim().to_ascii_lowercase();
-            if matches!(lower.as_str(), "proxy-connection" | "proxy-authorization" | "connection") {
+            if matches!(lower.as_str(), "proxy-connection" | "proxy-authorization" | "connection" | "host") {
                 continue;
-            }
-            if lower == "host" {
-                has_host = true;
             }
         }
         req_buf.push_str(hdr);
         req_buf.push_str("\r\n");
     }
-    if !has_host {
-        if port == 80 {
-            req_buf.push_str(&format!("Host: {host}\r\n"));
-        } else {
-            req_buf.push_str(&format!("Host: {host}:{port}\r\n"));
-        }
+    let host_hdr = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    if port == 80 {
+        req_buf.push_str(&format!("Host: {host_hdr}\r\n"));
+    } else {
+        req_buf.push_str(&format!("Host: {host_hdr}:{port}\r\n"));
     }
     req_buf.push_str("Connection: close\r\n\r\n");
     upstream.write_all(req_buf.as_bytes()).await?;
@@ -1079,5 +1137,82 @@ mod tests {
         assert_eq!(&echoed, b"early-bytes");
 
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn plain_http_replaces_client_host_header_with_checked_host() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.ok()?;
+            let mut r = BufReader::new(s);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).await.ok()?;
+                if line.trim().is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let _ = r.get_mut().write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            Some(head)
+        });
+        let mut policy = EgressPolicy::build(&["claude"], &["127.0.0.1".into()], EgressMode::StrictAllowlist, false);
+        policy.allowed_ports.push(port);
+        policy.allow_private_ips = true;
+        let state = Arc::new(EgressState { policy: RwLock::new(policy), hook: None });
+        let (mut client, server) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move { handle_client(server, state).await });
+        let req = format!("GET http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: blocked.example\r\nAccept: */*\r\n\r\n");
+        client.write_all(req.as_bytes()).await.unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(5), seen).await.unwrap().unwrap().unwrap();
+        drop(client);
+        let _ = srv.await;
+        assert!(!head.contains("blocked.example"), "client Host leaked upstream: {head}");
+        assert_eq!(head.matches("Host:").count(), 1, "{head}");
+        assert!(head.contains(&format!("Host: 127.0.0.1:{port}\r\n")), "{head}");
+        assert!(head.contains("Accept: */*"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn header_read_is_capped_and_rejects_bare_cr() {
+        // A line that never ends stops at the cap instead of buffering everything sent.
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'a'; 8192];
+            for _ in 0..64 {
+                if client.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut reader = BufReader::new(server);
+        let err = read_http_head(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(reader);
+        let _ = writer.await;
+
+        let mut reader = BufReader::new(&b"GET / HTTP/1.1\r\nX: a\rHost: evil\r\n\r\n"[..]);
+        assert!(read_http_head(&mut reader).await.is_err());
+    }
+
+    #[test]
+    fn ipv6_forms_embedding_private_ipv4_are_non_public() {
+        let np = |s: &str| is_non_public_ip(s.parse().unwrap());
+        // NAT64 well-known and local-use prefixes, 6to4, IPv4-compatible, Teredo, documentation.
+        assert!(np("64:ff9b::a9fe:a9fe"));
+        assert!(np("64:ff9b::10.0.0.1"));
+        assert!(np("64:ff9b:1::c0a8:101"));
+        assert!(np("2002:7f00:1::1"));
+        assert!(np("::10.0.0.1"));
+        assert!(np("2001:0:4136:e378::1"));
+        assert!(np("2001:db8::1"));
+        // NAT64 to a public IPv4 stays reachable (IPv6-only networks with DNS64 need it).
+        assert!(!np("64:ff9b::8.8.8.8"));
+        assert!(!np("2002:808:808::1"));
+        assert!(!np("2606:4700::1111"));
     }
 }

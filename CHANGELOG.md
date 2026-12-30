@@ -2,6 +2,17 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.2.1] - 2026-12-30
+
+### Entropy `v0.22.0`
+- **Upgraded Entropy harness (`v0.21.0` → `v0.22.0`)**: Sub-agents now inherit the parent session's hooks, so `post-tool` redaction hooks (`rewrite = true`) also cover sub-agent tool results. Entropy's new spending caps stay off, since Superviser runs local models (#138).
+
+### Security & Reliability
+- **Egress proxy allowlist bypass fixed**: Plain-HTTP requests forwarded the client's own `Host` header, so a request for an allowed URL could reach a blocked site through a shared CDN. The proxy now always sends the host it checked, caps header reads, rejects bare carriage returns in headers, and checks the IPv4 address inside NAT64, 6to4 and IPv4-compatible IPv6 addresses (#138).
+- **Sandbox profile**: A path containing a newline or NUL now stops the Seatbelt profile from being built, instead of silently becoming a rule for a different path (#138).
+- **Hardening**: The egress Unix socket gets the same ownership and permission checks as the guard socket; the `.git/info/exclude` temp file uses a random name; kiwix-tools extraction uses the system `tar` (#138).
+- **Lighter process control**: Stopping engines, cancelled model loads and leftover servers now signal processes directly instead of starting `/bin/kill`, and live meeting transcripts are rewritten at most every 5 seconds instead of on every chunk (#138).
+
 ## [1.2.0] - 2026-12-30
 
 ### Voice Live & MiniCPM-o Full-Duplex
