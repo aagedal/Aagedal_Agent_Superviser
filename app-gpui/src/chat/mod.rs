@@ -79,6 +79,7 @@ mod ask_user_card;
 mod command_palette;
 mod composer_ux;
 mod diff_review;
+mod effort_step;
 mod file_viewer;
 mod html_preview;
 mod split_pane;

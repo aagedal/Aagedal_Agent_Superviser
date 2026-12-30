@@ -2704,6 +2704,22 @@ impl ChatWindow {
             }
         }
 
+        // 1d-bis. ⌃⇧, / ⌃⇧. step reasoning effort down / up without opening the popover. Shifted
+        // punctuation may arrive as either the base key or its shifted glyph, so accept both.
+        if mods.control && mods.shift && !mods.platform && !mods.alt && !self.has_blocking_modal() {
+            match key {
+                "," | "<" => {
+                    self.step_reasoning_effort(-1, cx);
+                    return true;
+                }
+                "." | ">" => {
+                    self.step_reasoning_effort(1, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools (⌘⌥T toggles thinking
         // so global ⌘⇧T stays dedicated to opening Automations), ⌘⇧↓ inspect sub-agent,
         // ⌘⇧↑ step back to parent, ⌘⇧K stop sub-agent.

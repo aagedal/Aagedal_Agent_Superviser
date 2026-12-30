@@ -27,6 +27,7 @@ pub(super) enum PaletteAction {
     CycleChatMode,
     OpenModelPicker,
     OpenReasoningPicker,
+    StepReasoning(isize),
     OpenProjectFilter,
     ToggleGitCommit,
     ToggleSkills,
@@ -365,6 +366,24 @@ impl ChatWindow {
             "reasoning thinking effort",
             PaletteAction::OpenReasoningPicker,
             885,
+        );
+        push_action(
+            "Lower reasoning effort",
+            Some("Step thinking depth down one level"),
+            Some("⌃⇧,"),
+            IconName::Sparkles,
+            "reasoning thinking effort decrease less faster down step",
+            PaletteAction::StepReasoning(-1),
+            884,
+        );
+        push_action(
+            "Raise reasoning effort",
+            Some("Step thinking depth up one level"),
+            Some("⌃⇧."),
+            IconName::Sparkles,
+            "reasoning thinking effort increase more deeper up step",
+            PaletteAction::StepReasoning(1),
+            883,
         );
         push_action(
             "Filter sidebar by project",
@@ -1074,6 +1093,10 @@ impl ChatWindow {
                 self.close_all_header_popovers();
                 self.show_reasoning_popover = true;
                 cx.notify();
+            }
+            PaletteAction::StepReasoning(delta) => {
+                self.step_reasoning_effort(delta, cx);
+                self.focus_composer(window, cx);
             }
             PaletteAction::OpenProjectFilter => self.open_projects_popout(window, cx),
             PaletteAction::ToggleGitCommit => self.toggle_commit_panel(window, cx),
