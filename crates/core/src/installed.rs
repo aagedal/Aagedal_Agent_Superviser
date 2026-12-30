@@ -343,6 +343,11 @@ fn cleanup_partials_in(
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
             freed += cleanup_partials_in(&path, root, max_age, depth + 1, keep);
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "segments") {
+            // A parallel download's range list: goes with its `.part` file.
+            if !path.with_extension("").exists() {
+                let _ = std::fs::remove_file(&path);
+            }
         } else if ft.is_file() && path.extension().is_some_and(|e| e == "part") {
             let stale = entry
                 .metadata()
@@ -354,6 +359,7 @@ fn cleanup_partials_in(
                 let len = entry.metadata().map_or(0, |m| m.len());
                 if std::fs::remove_file(&path).is_ok() {
                     freed += len;
+                    let _ = std::fs::remove_file(crate::hub_segments::segments_path(&path));
                 }
             }
         }
@@ -1091,7 +1097,7 @@ pub async fn install_companion_file(
 
     let have = match std::fs::metadata(&dest) {
         Ok(m) if m.len() == file.size => file.size,
-        _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
+        _ => hub::partial_bytes(&dest, file.size),
     };
     let missing = file.size.saturating_sub(have);
     if let Some(free) = available_space(&canon_dir) {
@@ -1201,7 +1207,7 @@ fn missing_bytes_with_existing(dir: &Path, model: &CatalogModel, existing: &[Ins
             let have = match std::fs::metadata(&dest) {
                 Ok(m) if m.len() == file.size => file.size,
                 _ if find_local_file_match(dir, model, file, existing).is_some() => file.size,
-                _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
+                _ => hub::partial_bytes(&dest, file.size),
             };
             acc.saturating_add(file.size.saturating_sub(have))
         });
@@ -1211,7 +1217,7 @@ fn missing_bytes_with_existing(dir: &Path, model: &CatalogModel, existing: &[Ins
             let dest = draft_dir.join(&file.path);
             let have = match std::fs::metadata(&dest) {
                 Ok(m) if m.len() == file.size => file.size,
-                _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
+                _ => hub::partial_bytes(&dest, file.size),
             };
             acc.saturating_add(file.size.saturating_sub(have))
         })
@@ -1356,6 +1362,7 @@ mod tests {
         let stale_dir = paths.models().join("org").join("repo").join("Q4_K_M");
         std::fs::create_dir_all(&stale_dir).unwrap();
         std::fs::write(stale_dir.join("model.gguf.part"), vec![0u8; 256]).unwrap();
+        std::fs::write(stale_dir.join("model.gguf.part.segments"), b"{}").unwrap();
         // Zero max_age sweeps immediately and prunes empty incomplete dirs.
         let freed = cleanup_stale_partials(&paths, std::time::Duration::ZERO);
         assert_eq!(freed, 256);

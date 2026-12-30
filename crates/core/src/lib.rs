@@ -15,6 +15,7 @@ pub mod entropy_runtime;
 pub mod gguf;
 pub mod hardware;
 pub mod hub;
+pub mod hub_segments;
 pub mod installed;
 pub mod knowledge;
 pub(crate) mod managed;

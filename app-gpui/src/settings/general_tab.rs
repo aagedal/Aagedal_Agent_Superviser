@@ -11,6 +11,37 @@ use super::*;
 use crate::theme::{ColorScheme, ThemeConfig, ThemePreset};
 
 impl SettingsWindow {
+    fn download_connections_row(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.backend.app.download_connections();
+        let options = [1usize, 2, 4, 8].map(|n| (n, SharedString::from(n.to_string()), None));
+        kit::row(
+            "Parallel connections",
+            Some(
+                "Model files over 256 MB download in several pieces at once, which is usually faster. Use 1 if downloads fail on your network. Applies to new and resumed downloads."
+                    .into(),
+            ),
+            kit::segmented(
+                "general-download-connections",
+                options,
+                current,
+                {
+                    let view = cx.entity().downgrade();
+                    move |n, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if let Err(e) = this.backend.app.set_download_connections(n) {
+                                this.set_notice(format!("{e:#}"), true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+                p,
+            ),
+            p,
+        )
+    }
+
     pub(super) fn render_general_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
@@ -100,6 +131,7 @@ impl SettingsWindow {
                 ))
             })
             .when(is_chat_mode, |col| col.child(self.render_storage_section(p, cx)))
+            .child(kit::section("Downloads", [self.download_connections_row(p, cx)], p))
             .when(autostart::is_supported(), |col| {
                 col.child(kit::section(
                     "Startup",

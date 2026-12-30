@@ -318,6 +318,14 @@ pub enum StartupModelPolicy {
     Specific { model_id: String },
 }
 
+fn default_download_connections() -> usize {
+    superviser_core::hub_segments::DEFAULT_CONNECTIONS
+}
+
+/// The `download_connections` setting, read by [`App::hub`] (which has no `&self`).
+static DOWNLOAD_CONNECTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(superviser_core::hub_segments::DEFAULT_CONNECTIONS);
+
 fn default_true() -> bool {
     true
 }
@@ -639,6 +647,9 @@ pub struct Settings {
     /// Whether finished replies show the per-turn token stats footer (default: on).
     #[serde(default = "default_true")]
     pub show_turn_stats: bool,
+    /// Connections a large model file downloads over (1 = a single stream).
+    #[serde(default = "default_download_connections")]
+    pub download_connections: usize,
     /// Opt-in OS desktop notifications for watched PR events (CI failures, passes, merges).
     /// Off by default.
     #[serde(default)]
@@ -729,6 +740,7 @@ impl Default for Settings {
             pr_watch_default_max_fix_attempts: 3,
             turn_notifications: crate::notify::TurnNotifications::default(),
             show_turn_stats: true,
+            download_connections: default_download_connections(),
             pr_system_notifications: false,
             pr_notify_when_unfocused: true,
             pr_notify_in_other_thread: true,
@@ -1893,6 +1905,7 @@ impl App {
             });
         }
         let mut settings: Settings = load_json_or_backup(&paths.settings(), "settings.json");
+        DOWNLOAD_CONNECTIONS.store(settings.download_connections, std::sync::atomic::Ordering::Relaxed);
         settings.migrate();
         let conversations = Conversations::new(paths.saved_conversations());
         if startup_cleanup {
@@ -2095,6 +2108,20 @@ impl App {
 
     pub fn hub() -> Hub {
         Hub::new(secrets::hf_token())
+            .with_connections(DOWNLOAD_CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Connections a large model file downloads over (1 = a single stream).
+    pub fn download_connections(&self) -> usize {
+        DOWNLOAD_CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes effect for downloads started (or resumed) afterwards.
+    pub fn set_download_connections(&self, n: usize) -> anyhow::Result<()> {
+        let n = n.clamp(1, superviser_core::hub_segments::MAX_CONNECTIONS);
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).download_connections = n;
+        DOWNLOAD_CONNECTIONS.store(n, std::sync::atomic::Ordering::Relaxed);
+        self.save_settings()
     }
 
     /// Status of the local Apple Silicon MLX runtime (`vllm-mlx`, `mlx-lm`, or bundled sidecar).

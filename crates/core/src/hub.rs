@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 use crate::basalt::{self, BASALT_HEADER_BYTES, BasaltFileInfo, BasaltHeader};
 use crate::catalog::ModelFormat;
 use crate::gguf::{self, GgufError, GgufInfo};
+use crate::hub_segments;
 use crate::mlx;
 use crate::quant;
 
@@ -27,6 +28,10 @@ pub struct Hub {
     client: reqwest::Client,
     endpoint: String,
     token: Option<String>,
+    /// Range requests a large file downloads over at once; 1 means a single stream.
+    connections: usize,
+    /// Files at least this large use `connections` (a field so tests can lower it).
+    parallel_min_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -131,7 +136,20 @@ impl Hub {
             .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("HTTP client");
-        Self { client, endpoint: ENDPOINT.to_string(), token: token.filter(|t| !t.is_empty()) }
+        Self {
+            client,
+            endpoint: ENDPOINT.to_string(),
+            token: token.filter(|t| !t.is_empty()),
+            connections: hub_segments::DEFAULT_CONNECTIONS,
+            parallel_min_bytes: hub_segments::PARALLEL_MIN_BYTES,
+        }
+    }
+
+    /// Downloads files of at least [`hub_segments::PARALLEL_MIN_BYTES`] over `n` connections
+    /// (clamped to 1..=[`hub_segments::MAX_CONNECTIONS`]); 1 keeps a single stream.
+    pub fn with_connections(mut self, n: usize) -> Self {
+        self.connections = n.clamp(1, hub_segments::MAX_CONNECTIONS);
+        self
     }
 
     fn get(&self, url: &str) -> reqwest::RequestBuilder {
@@ -547,12 +565,23 @@ impl Hub {
             tokio::fs::create_dir_all(parent).await?;
         }
         let part = part_path(dest);
+        let sidecar = hub_segments::segments_path(&part);
+        let parallel = self.connections > 1 && file.size >= self.parallel_min_bytes;
+        let segmented = tokio::fs::try_exists(&sidecar).await.unwrap_or(false);
+        if segmented && !parallel {
+            // Left by a parallel download: keep its written prefix and go on over one stream.
+            hub_segments::convert_to_single_stream(&part, file.size).await?;
+        }
         let mut have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
         if have > file.size {
             tokio::fs::remove_file(&part).await?;
+            let _ = tokio::fs::remove_file(&sidecar).await;
             have = 0;
         }
-        progress(have);
+        if !(segmented && parallel) {
+            // A segmented `.part` is pre-sized; the segmented download reports its own progress.
+            progress(have);
+        }
 
         const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let confirmed_empty = file.size == 0
@@ -560,6 +589,21 @@ impl Hub {
                 .sha256
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case(EMPTY_SHA256));
+
+        let mut sequential = !confirmed_empty && (file.size == 0 || have < file.size);
+        if parallel && (sequential || segmented) {
+            let url = self.file_url(repo, revision, &file.path);
+            let get = |u: &str| self.get(u);
+            match hub_segments::download(get, &url, &part, file.size, self.connections, cancel, &mut progress).await? {
+                hub_segments::Outcome::Complete => sequential = false,
+                hub_segments::Outcome::RangesUnsupported => {
+                    tracing::info!("{} is served without byte ranges; downloading over one stream", file.path);
+                    have = hub_segments::convert_to_single_stream(&part, file.size).await?;
+                    progress(have);
+                    sequential = have < file.size;
+                }
+            }
+        }
 
         if confirmed_empty {
             if cancel.load(Ordering::Relaxed) {
@@ -573,7 +617,7 @@ impl Hub {
                     .open(&part)
                     .await?;
             }
-        } else if file.size == 0 || have < file.size {
+        } else if sequential {
             const MAX_DOWNLOAD_ATTEMPTS: usize = 4;
             let url = self.file_url(repo, revision, &file.path);
             let mut attempt = 0usize;
@@ -713,6 +757,11 @@ pub fn part_path(dest: &Path) -> std::path::PathBuf {
     let mut name = dest.as_os_str().to_os_string();
     name.push(".part");
     std::path::PathBuf::from(name)
+}
+
+/// Bytes of a `size`-byte download to `dest` already written to its `.part` file.
+pub fn partial_bytes(dest: &Path, size: u64) -> u64 {
+    hub_segments::written_bytes(&part_path(dest), size)
 }
 
 fn collect_mmproj_files(entries: Vec<TreeEntry>) -> Vec<RemoteFile> {
@@ -1242,5 +1291,89 @@ mod tests {
             part1_basalt.entry_file().map(|f| f.path.as_str()),
             Some("Model-NVFP4-01.basalt")
         );
+    }
+
+    fn local_hub(url: &str, connections: usize) -> Hub {
+        Hub {
+            client: reqwest::Client::new(),
+            endpoint: url.trim_end_matches("/file.bin").to_string(),
+            token: None,
+            connections,
+            parallel_min_bytes: 1,
+        }
+    }
+
+    fn remote(body: &[u8]) -> RemoteFile {
+        use sha2::Digest;
+        RemoteFile {
+            path: "model.gguf".into(),
+            size: body.len() as u64,
+            sha256: Some(hex::encode(sha2::Sha256::digest(body))),
+        }
+    }
+
+    fn temp_dest(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sv-hub-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("model.gguf")
+    }
+
+    /// A pre-sized segmented `.part` holding only `body[..written]`.
+    fn seed_segmented_part(dest: &Path, body: &[u8], written: usize) {
+        let part = part_path(dest);
+        let mut bytes = vec![0u8; body.len()];
+        bytes[..written].copy_from_slice(&body[..written]);
+        std::fs::write(&part, bytes).unwrap();
+        let mut map = hub_segments::SegmentMap::new(body.len() as u64);
+        map.insert(0, written as u64);
+        std::fs::write(hub_segments::segments_path(&part), serde_json::to_vec(&map).unwrap()).unwrap();
+        assert_eq!(partial_bytes(dest, body.len() as u64), written as u64);
+    }
+
+    #[tokio::test]
+    async fn parallel_download_finishes_a_pre_sized_segmented_part() {
+        let body = hub_segments::test_support::payload(20_000);
+        let (url, _) = hub_segments::test_support::serve(body.clone(), true).await;
+        let dest = temp_dest("parallel");
+        seed_segmented_part(&dest, &body, 3000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut seen = Vec::new();
+        local_hub(&url, 4)
+            .download("org/repo", "main", &remote(&body), &dest, &cancel, |n| seen.push(n))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *body);
+        assert!(!hub_segments::segments_path(&part_path(&dest)).exists());
+        // Progress starts from the written ranges, not the pre-sized file length.
+        assert_eq!(seen.first(), Some(&3000));
+        assert_eq!(seen.last(), Some(&20_000));
+    }
+
+    #[tokio::test]
+    async fn single_stream_continues_a_segmented_part_from_its_prefix() {
+        let body = hub_segments::test_support::payload(20_000);
+        let (url, _) = hub_segments::test_support::serve(body.clone(), true).await;
+        let dest = temp_dest("single");
+        seed_segmented_part(&dest, &body, 3000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        local_hub(&url, 1)
+            .download("org/repo", "main", &remote(&body), &dest, &cancel, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *body);
+    }
+
+    #[tokio::test]
+    async fn parallel_download_falls_back_when_ranges_are_ignored() {
+        let body = hub_segments::test_support::payload(20_000);
+        let (url, _) = hub_segments::test_support::serve(body.clone(), false).await;
+        let dest = temp_dest("fallback");
+        let cancel = Arc::new(AtomicBool::new(false));
+        local_hub(&url, 4)
+            .download("org/repo", "main", &remote(&body), &dest, &cancel, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *body);
     }
 }
