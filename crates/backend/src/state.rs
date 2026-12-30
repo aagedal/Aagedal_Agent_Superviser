@@ -431,6 +431,28 @@ impl ModelRunConfig {
     }
 }
 
+/// How a remembered window was shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowFrameState {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// A remembered window position and size in logical pixels (for maximized and fullscreen
+/// windows, the size they return to).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub state: WindowFrameState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -623,6 +645,9 @@ pub struct Settings {
     /// were created as `Develop` before kinds were inferred, so a docs folder opened in Build mode.
     #[serde(default)]
     pub project_kinds_inferred: bool,
+    /// Where the main window was and how big, restored on the next launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_window_frame: Option<WindowFrame>,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -694,6 +719,7 @@ impl Default for Settings {
             pr_notify_when_unfocused: true,
             pr_notify_in_other_thread: true,
             project_kinds_inferred: false,
+            main_window_frame: None,
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
@@ -2420,6 +2446,33 @@ impl App {
             self.save_settings()?;
         }
         Ok(())
+    }
+
+    /// The main window's last remembered frame.
+    pub fn main_window_frame(&self) -> Option<WindowFrame> {
+        self.settings.lock().unwrap().main_window_frame
+    }
+
+    /// Remembers the main window's frame in memory; returns whether it changed. Call
+    /// [`Self::save_main_window_frame`] once resizing settles to write it to disk.
+    pub fn remember_main_window_frame(&self, frame: WindowFrame) -> bool {
+        let valid = [frame.x, frame.y, frame.width, frame.height]
+            .iter()
+            .all(|v| v.is_finite())
+            && frame.width >= 1.0
+            && frame.height >= 1.0;
+        if !valid {
+            return false;
+        }
+        let mut settings = self.settings.lock().unwrap();
+        let changed = settings.main_window_frame != Some(frame);
+        settings.main_window_frame = Some(frame);
+        changed
+    }
+
+    /// Persists the frame stored by [`Self::remember_main_window_frame`].
+    pub fn save_main_window_frame(&self) -> anyhow::Result<()> {
+        self.save_settings()
     }
 
     /// Sets and persists the UI mode (marking mode as chosen) and notifies all open windows
