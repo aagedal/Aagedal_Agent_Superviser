@@ -68,59 +68,82 @@ impl SettingsWindow {
         };
 
         v_flex()
-            .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Safety"),
-            )
-            .child(div().text_sm().text_color(p.muted).child(
-                "The guard checks every tool call the model makes before the agent runs it. Risky calls are blocked right away; borderline (WARN) calls can also get a second opinion from a small local judge model. The defaults are safe: you don't need to change anything here.",
+            .gap_5()
+            .child(kit::page_header(
+                "Safety",
+                "The guard checks every tool call the model makes before the agent runs it, and blocks risky ones right away. The defaults are safe: you don't need to change anything here.",
+                p,
             ))
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Decision judge (d3-mini)"),
-                                    )
-                                    .child(crate::learn::inline_explainer_popover(
-                                        "safety-judge-exp",
-                                        "How it works",
-                                        &crate::learn::DECISION_JUDGE_CONCEPT,
-                                        None,
-                                        px(11.0),
-                                        gpui_kit::FontWeight::NORMAL,
-                                        p.muted,
-                                        p.muted.opacity(0.55),
-                                        p,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(judge_status_color)
-                                    .child(judge_status_label),
-                            ),
+            .child({
+                let memory_note = if judge_fits {
+                    format!(
+                        "Uses about {} of memory beside your chat model.",
+                        gib(judge_mem)
                     )
-                    .when_some(judge_failed_error, |card, err| {
+                } else {
+                    "This Mac doesn't have enough memory to run it beside a chat model.".to_string()
+                };
+                let control = if judge_fits && !judge_installed {
+                    let dl_size = judge_model.as_ref().map_or(0, |m| m.quant.size);
+                    Button::new("dl-judge")
+                        .primary()
+                        .small()
+                        .disabled(judge_downloading)
+                        .icon(IconName::Download)
+                        .label(if judge_downloading {
+                            "Downloading…".to_string()
+                        } else {
+                            format!("Download ({})", gib(dl_size))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(e) = this.backend.start_download_judge() {
+                                this.set_notice(e, true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(judge_status_color)
+                                .child(if self.judge_saving {
+                                    "Saving…".to_string()
+                                } else {
+                                    judge_status_label
+                                }),
+                        )
+                        .child(
+                            Switch::new("judge-enabled")
+                                .checked(judge_on)
+                                .disabled(!judge_fits || !judge_installed || self.judge_saving)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.update_judge_async(Some(*checked), None, cx);
+                                })),
+                        )
+                        .into_any_element()
+                };
+
+                let mut rows: Vec<AnyElement> = vec![kit::row(
+                    "Second opinion on borderline calls",
+                    Some(
+                        format!(
+                            "A small local model (d3-mini) reviews calls the guard is unsure about and blocks those that don't fit the task. Off by default. {memory_note}"
+                        )
+                        .into(),
+                    ),
+                    control,
+                    p,
+                )];
+                if judge_failed_error.is_some() {
+                    rows.push(kit::row_body(
+                        v_flex()
+                            .w_full()
+                            .when_some(judge_failed_error, |card, err| {
                         let (primary_text, log_path) = split_notice_log_path(&err);
                         let has_log = log_path.is_some();
                         let log_path_for_btn = log_path.clone();
@@ -217,119 +240,51 @@ impl SettingsWindow {
                                 }),
                         )
                     })
-                    .child(div().text_xs().text_color(p.muted).child(if judge_fits {
-                        format!(
-                            "Uses about {} of memory beside your chat model when running.",
-                            gib(judge_mem)
-                        )
-                    } else {
-                        "This Mac does not have enough memory to run the judge beside a chat model."
-                            .into()
-                    }))
-                    .when(judge_fits && !judge_installed, |card| {
-                        let dl_size = judge_model
-                            .as_ref()
-                            .map_or(0, |m| m.quant.size);
-                        card.child(
-                            h_flex().gap_2().child(
-                                Button::new("dl-judge")
-                                    .primary()
-                                    .small()
-                                    .disabled(judge_downloading)
-                                    .label(if judge_downloading {
-                                        "Downloading safety check model…"
-                                    } else {
-                                        "Download safety check model"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Err(e) = this.backend.start_download_judge() {
-                                            this.set_notice(e, true, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(div().text_xs().text_color(p.muted).child(gib(dl_size))),
-                        )
-                    })
+                    ));
+                }
+                if judge_on {
+                    rows.push(kit::row(
+                        "Block if it doesn't answer within 30 seconds",
+                        Some("Safer, but a slow judge can hold up the agent.".into()),
+                        Switch::new("judge-fail-closed")
+                            .small()
+                            .checked(judge_fail_closed)
+                            .disabled(self.judge_saving)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.update_judge_async(None, Some(*checked), cx);
+                            })),
+                        p,
+                    ));
+                }
+
+                v_flex()
+                    .gap_2()
                     .child(
                         h_flex()
-                            .items_center()
+                            .px_1()
                             .gap_2()
+                            .items_center()
                             .child(
-                                Checkbox::new("judge-enabled")
-                                    .checked(judge_on)
-                                    .disabled(!judge_fits || !judge_installed || self.judge_saving)
-                                    .label("Check WARN calls with the decision judge")
-                                    .on_click(cx.listener(move |this, checked, _, cx| {
-                                        let enable = *checked;
-                                        this.judge_saving = true;
-                                        cx.notify();
-                                        let (tx, rx) = tokio::sync::oneshot::channel();
-                                        let app = this.backend.app.clone();
-                                        this.backend.tokio.spawn(async move {
-                                            let res = app
-                                                .update_judge(Some(enable), None)
-                                                .await
-                                                .map_err(|e| format!("{e:#}"));
-                                            let _ = tx.send(res);
-                                        });
-                                        cx.spawn(async move |this, cx| {
-                                            let res = rx.await;
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.judge_saving = false;
-                                                if let Ok(Err(e)) = res {
-                                                    this.set_notice(e, true, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
-                                            });
-                                        })
-                                        .detach();
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("Decision judge"),
                             )
-                            .when(self.judge_saving, |row| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .child("Saving…"),
-                                )
-                            }),
+                            .child(crate::learn::inline_explainer_popover(
+                                "safety-judge-exp",
+                                "How it works",
+                                &crate::learn::DECISION_JUDGE_CONCEPT,
+                                None,
+                                px(11.0),
+                                gpui_kit::FontWeight::NORMAL,
+                                p.muted,
+                                p.muted.opacity(0.55),
+                                p,
+                            )),
                     )
-                    .child(
-                        Checkbox::new("judge-fail-closed")
-                            .checked(judge_fail_closed)
-                            .disabled(!judge_on || self.judge_saving)
-                            .label("Block the call if the judge doesn't answer within 30 seconds")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                let fc = *checked;
-                                this.judge_saving = true;
-                                cx.notify();
-                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                let app = this.backend.app.clone();
-                                this.backend.tokio.spawn(async move {
-                                    let res = app
-                                        .update_judge(None, Some(fc))
-                                        .await
-                                        .map_err(|e| format!("{e:#}"));
-                                    let _ = tx.send(res);
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    let res = rx.await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.judge_saving = false;
-                                        if let Ok(Err(e)) = res {
-                                            this.set_notice(e, true, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    });
-                                })
-                                .detach();
-                            })),
-                    ),
-            )
+                    .child(kit::card(rows, p))
+            })
             .child(self.render_harness_privacy_section(
                 disable_harness_telemetry,
                 egress_proxy_enabled,
@@ -814,5 +769,37 @@ impl SettingsWindow {
             rows,
             p,
         )
+    }
+
+    /// Saves the judge on/off and fail-closed choices off the UI thread.
+    fn update_judge_async(
+        &mut self,
+        enable: Option<bool>,
+        fail_closed: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.judge_saving = true;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.backend.app.clone();
+        self.backend.tokio.spawn(async move {
+            let res = app
+                .update_judge(enable, fail_closed)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.judge_saving = false;
+                if let Ok(Err(e)) = res {
+                    this.set_notice(e, true, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }
