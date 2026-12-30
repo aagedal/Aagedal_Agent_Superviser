@@ -39,6 +39,10 @@ pub struct TrayController {
 
 impl TrayController {
     pub fn new(backend: &Arc<Backend>) -> Result<(Self, mpsc::UnboundedReceiver<TrayAction>)> {
+        // muda builds GTK menus on Linux and panics if GTK isn't initialised yet. Without a
+        // display GTK can't start, so go without a tray rather than crash.
+        #[cfg(target_os = "linux")]
+        gtk::init().context("starting GTK for the tray menu")?;
         let icon = load_tray_icon()?;
         let menu = build_menu(&backend.app)?;
         let builder = TrayIconBuilder::new();
