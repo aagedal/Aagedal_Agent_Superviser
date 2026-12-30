@@ -619,6 +619,10 @@ pub struct Settings {
     /// Send a PR system notification when viewing a different thread or project inside the app.
     #[serde(default = "default_true")]
     pub pr_notify_in_other_thread: bool,
+    /// "Delete old tool-call output": a daily pass shrinks tool output in old and compacted
+    /// stored chats (see `tool_output_retention`). Off by default.
+    #[serde(default)]
+    pub delete_old_tool_output: bool,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -689,6 +693,7 @@ impl Default for Settings {
             pr_system_notifications: false,
             pr_notify_when_unfocused: true,
             pr_notify_in_other_thread: true,
+            delete_old_tool_output: false,
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
