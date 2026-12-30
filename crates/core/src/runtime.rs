@@ -2315,6 +2315,7 @@ mod tests {
             spec_draft_n_max: None,
             lazy_bytes: 0,
             splash_draft: None,
+            gguf_draft: None,
             splash_resident_bytes: 0,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,

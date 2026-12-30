@@ -175,7 +175,7 @@ pub fn validate_model(model: &CatalogModel) -> anyhow::Result<()> {
     let bad_segment = |s: &str| s.is_empty() || s == "." || s == ".." || s.contains('\\');
     anyhow::ensure!(!model.repo.is_empty() && !model.repo.split('/').any(bad_segment), "unsafe model repo {}", model.repo);
     anyhow::ensure!(!bad_segment(&model.quant.label) && !model.quant.label.contains('/'), "unsafe quant label {}", model.quant.label);
-    for file in &model.quant.files {
+    for file in model.quant.files.iter().chain(&model.gguf_draft) {
         let p = Path::new(&file.path);
         anyhow::ensure!(
             !file.path.is_empty()
@@ -771,6 +771,7 @@ fn install_moeshift_from_local_with_free_space(
             0
         },
         splash_draft: None,
+        gguf_draft: None,
         splash_resident_bytes: 0,
         moeshift_resident_bytes,
         moeshift_experts_bytes: inspected.total_expert_bytes,
@@ -938,7 +939,8 @@ pub async fn install_to_with_existing(
     }
     let total = model.total_download_size();
     let mut finished = 0u64;
-    for file in &model.quant.files {
+    // The companion draft (if any) comes from the same repo and revision and is saved the same way.
+    for file in model.quant.files.iter().chain(&model.gguf_draft) {
         let dest = local_file_dest(&dir, model, &file.path);
         anyhow::ensure!(dest.starts_with(&dir) && !file.path.contains(".."), "unsafe file path {}", file.path);
         if std::fs::metadata(&dest).is_ok_and(|m| m.len() == file.size) {
@@ -1129,7 +1131,7 @@ pub fn remove_companion_file(paths: &Paths, model: &InstalledModel, target: &Pat
         canon_target.file_name().is_none_or(|n| n != MANIFEST),
         "refusing to delete model manifest"
     );
-    for primary in &model.model.quant.files {
+    for primary in model.model.quant.files.iter().chain(&model.model.gguf_draft) {
         let primary_path = local_file_dest(&canon_dir, &model.model, &primary.path);
         if let Ok(canon_primary) = std::fs::canonicalize(&primary_path) {
             anyhow::ensure!(canon_primary != canon_target, "refusing to delete primary model weight");
@@ -1178,6 +1180,7 @@ fn missing_bytes_with_existing(dir: &Path, model: &CatalogModel, existing: &[Ins
         .quant
         .files
         .iter()
+        .chain(&model.gguf_draft)
         .fold(0u64, |acc, file| {
             let dest = local_file_dest(dir, model, &file.path);
             let have = match std::fs::metadata(&dest) {

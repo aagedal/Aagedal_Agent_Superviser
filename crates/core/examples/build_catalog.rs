@@ -24,6 +24,9 @@ struct Source {
     sampling: Option<Sampling>,
     reasoning_budget: Option<u32>,
     spec_draft_n_max: Option<u32>,
+    /// Path of a speculative-decoding draft GGUF in the same repo (e.g. `mtp-*.gguf`) to download
+    /// with a plain GGUF entry.
+    gguf_draft: Option<String>,
     splash_draft_repo: Option<String>,
     #[serde(default)]
     splash_resident_bytes: u64,
@@ -144,6 +147,14 @@ async fn main() -> anyhow::Result<()> {
         model.sampling = source.sampling;
         model.reasoning_budget = source.reasoning_budget;
         model.spec_draft_n_max = source.spec_draft_n_max;
+        model.gguf_draft = match source.gguf_draft.as_deref() {
+            Some(path) if model.format == ModelFormat::Gguf => match model.gguf_draft.take() {
+                Some(pinned) if pinned.path == path => Some(pinned),
+                _ => Some(hub.repo_file(&model.repo, &model.revision, path).await?),
+            },
+            Some(_) => anyhow::bail!("{}: gguf_draft applies to plain GGUF entries only", source.repo),
+            None => None,
+        };
         eprintln!(
             "{:<50} {:<11} {:>6.1} GiB  kv {:>7} B/token  ctx {:?}  {}",
             model.repo,

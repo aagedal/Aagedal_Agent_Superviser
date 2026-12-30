@@ -1347,7 +1347,7 @@
       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
       "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
       "name": "NemoChonk Nano 95B-A7B",
-      "description": "Mistral 5 Nano 95B mixture-of-experts model (7B active, 1M context) in Unsloth Dynamic 4-bit for 64 GB+ machines.",
+      "description": "Mistral 5 Nano 95B mixture-of-experts model (7B active, 1M context) in Unsloth Dynamic 4-bit for 64 GB+ machines, with its MTP draft for speculative decoding.",
       "format": "gguf",
       "capability": 10,
       "active_params": 6.7,
@@ -1362,6 +1362,12 @@
         "min_p": 0.005,
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
+      },
+      "spec_draft_n_max": 1,
+      "gguf_draft": {
+        "path": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "size": 3530492736,
+        "sha256": "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce"
       },
       "is_moe": true,
       "quant": {
