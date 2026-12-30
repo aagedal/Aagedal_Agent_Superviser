@@ -94,6 +94,7 @@ mod input;
 mod messages;
 mod minimap;
 mod presenter;
+mod queue_reorder;
 mod session;
 mod side_chat;
 mod sidebar_list;
