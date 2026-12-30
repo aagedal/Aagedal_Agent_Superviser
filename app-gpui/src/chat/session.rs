@@ -851,6 +851,7 @@ impl ChatWindow {
                     usage: self.usage,
                     last_turn_metrics: self.last_turn_metrics.clone(),
                     session_metrics: self.session_metrics.clone(),
+                    turn_stats: self.turn_stats.clone(),
                     subagents: self.subagents.clone(),
                     checkpoints: self.checkpoints.clone(),
                     can_redo: self.can_redo,
@@ -1161,6 +1162,7 @@ impl ChatWindow {
         self.usage = None;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
+        self.turn_stats.clear();
         self.busy = false;
         self.working_since = None;
         self.working_phase = WorkingPhase::ReadingPrompt;
@@ -1284,6 +1286,7 @@ impl ChatWindow {
             self.usage = snap.usage;
             self.last_turn_metrics = snap.last_turn_metrics;
             self.session_metrics = snap.session_metrics;
+            self.turn_stats = snap.turn_stats;
             self.subagents = snap.subagents;
             self.checkpoints = snap.checkpoints;
             self.can_redo = snap.can_redo;
@@ -4518,6 +4521,7 @@ impl ChatWindow {
         self.tasks_expanded = false;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
+        self.turn_stats.clear();
         self.expanded_full_diffs.clear();
         self.clear_file_caches();
         self.sessions_error = None;

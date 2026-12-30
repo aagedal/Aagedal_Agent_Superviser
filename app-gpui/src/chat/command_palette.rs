@@ -52,6 +52,7 @@ pub(super) enum PaletteAction {
     PreviousTurn,
     NextTurn,
     CycleToolVisibility,
+    ToggleTurnStats,
     ToggleSideChat,
     ClearSessionDivider,
     PopOutCurrentThread,
@@ -664,6 +665,19 @@ impl ChatWindow {
             819,
         );
         push_action(
+            if self.show_turn_stats {
+                "Hide token stats under replies"
+            } else {
+                "Show token stats under replies"
+            },
+            Some("Input and output tokens, speed and time for each finished turn"),
+            None,
+            IconName::Eye,
+            "turn stats tokens input output prompt completion cached tok/s speed footer usage",
+            PaletteAction::ToggleTurnStats,
+            818,
+        );
+        push_action(
             if self.show_side_chat {
                 "Close Side chat (/btw)"
             } else {
@@ -1171,6 +1185,10 @@ impl ChatWindow {
             }
             PaletteAction::CycleToolVisibility => {
                 self.cycle_tool_visibility(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleTurnStats => {
+                self.toggle_turn_stats(cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::ToggleSideChat => {

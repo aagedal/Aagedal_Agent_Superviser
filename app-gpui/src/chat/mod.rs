@@ -101,6 +101,7 @@ mod sidebar_list;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
+mod turn_stats;
 mod types;
 mod ux_enhancements;
 mod visuals;
@@ -237,6 +238,8 @@ pub struct ChatWindow {
     acp_usage_updated_this_turn: bool,
     last_turn_metrics: Option<TurnMetrics>,
     session_metrics: TurnMetrics,
+    /// Per-turn token stats pinned to each turn's final reply block.
+    turn_stats: turn_stats::TurnStatsMap,
     chat_mode: ChatMode,
     show_desk_drawer: bool,
     desk_tab: DeskDrawerTab,
@@ -648,6 +651,8 @@ pub struct ChatWindow {
     expanded_cli_groups: HashSet<usize>,
     // Whole-turn folding, tool-call visibility mode, long-thread turn windowing, and long user-prompt folding
     tool_visibility: turn_folding::ToolCallVisibility,
+    /// Show the token stats footer under finished replies.
+    show_turn_stats: bool,
     expanded_turn_folds: HashSet<usize>,
     expanded_user_prompts: HashSet<usize>,
     visible_turn_window: Option<usize>,
@@ -1634,6 +1639,7 @@ impl ChatWindow {
             acp_usage_updated_this_turn: false,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
+            turn_stats: HashMap::new(),
             chat_mode: if initial_desk_mode {
                 ChatMode::Desk
             } else {
@@ -2016,6 +2022,7 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
+            show_turn_stats: true,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
             visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
