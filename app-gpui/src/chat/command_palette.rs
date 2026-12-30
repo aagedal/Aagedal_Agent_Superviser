@@ -57,6 +57,9 @@ pub(super) enum PaletteAction {
     PopOutCurrentThread,
     EnhancePromptImprove,
     EnhancePromptRephrase,
+    CopyPromptLink,
+    CopyPromptLinkWithContext,
+    CopyThreadPromptLink,
     NewThreadGroup,
     CycleThemePreset,
     ToggleSidebarDensity,
@@ -716,6 +719,39 @@ impl ChatWindow {
             PaletteAction::EnhancePromptRephrase,
             815,
         );
+        if !self.composer.read(cx).value().trim().is_empty() {
+            push_action(
+                "Copy prompt link",
+                Some("Copy a superviser:// link that opens your draft as a new prompt"),
+                None,
+                IconName::Link2,
+                "share url deep link superviser draft prompt copy clipboard",
+                PaletteAction::CopyPromptLink,
+                814,
+            );
+            if self.selected_project.is_some() {
+                push_action(
+                    "Copy prompt link with project and model",
+                    Some("Copy a link that opens your draft in this project with this model"),
+                    None,
+                    IconName::Link2,
+                    "share url deep link superviser draft prompt copy clipboard project model",
+                    PaletteAction::CopyPromptLinkWithContext,
+                    813,
+                );
+            }
+            if self.active_session.is_some() {
+                push_action(
+                    "Copy prompt link to this thread",
+                    Some("Copy a link that puts your draft in this thread's composer"),
+                    None,
+                    IconName::Link2,
+                    "share url deep link superviser draft prompt copy clipboard thread",
+                    PaletteAction::CopyThreadPromptLink,
+                    812,
+                );
+            }
+        }
         push_action(
             "New sidebar thread group",
             Some("Group related threads across projects in the sidebar"),
@@ -1186,6 +1222,15 @@ impl ChatWindow {
             }
             PaletteAction::PopOutCurrentThread => {
                 self.pop_out_current_thread(cx);
+            }
+            PaletteAction::CopyPromptLink => {
+                self.copy_prompt_link_from_draft(false, cx);
+            }
+            PaletteAction::CopyPromptLinkWithContext => {
+                self.copy_prompt_link_from_draft(true, cx);
+            }
+            PaletteAction::CopyThreadPromptLink => {
+                self.copy_thread_prompt_link_from_draft(cx);
             }
             PaletteAction::EnhancePromptImprove => {
                 self.enhance_composer_prompt(

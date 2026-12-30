@@ -2317,6 +2317,30 @@ impl ChatWindow {
                                             })),
                                     )
                                 })
+                                .when(!text.trim().is_empty(), |row| {
+                                    let link_copy_id = 600_000 + block_idx;
+                                    let link_copied = self.copied_block == Some(link_copy_id);
+                                    let link_text = text.clone();
+                                    row.child(
+                                        Button::new(("copy-user-msg-link", link_copy_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if link_copied {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Link2
+                                            })
+                                            .label(if link_copied { "Copied" } else { "Copy prompt link" })
+                                            .tooltip("Copy a superviser:// link that opens this prompt as a new draft")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_prompt_link_for_message(
+                                                    &link_text,
+                                                    link_copy_id,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
                                 .when_some(cp_idx, |row, idx| {
                                     row.child(
                                         Button::new(("rewind-toggle", idx))

@@ -94,6 +94,7 @@ mod input;
 mod messages;
 mod minimap;
 mod presenter;
+mod prompt_link_ui;
 mod session;
 mod side_chat;
 mod sidebar_list;
@@ -355,6 +356,7 @@ pub struct ChatWindow {
     pending_send: Option<PendingSend>,
     pending_harness_switch: Option<PendingHarnessSwitch>,
     mid_thread_model_warning: Option<MidThreadModelWarning>,
+    prompt_link: prompt_link_ui::PromptLinkState,
     pending_handoff: Option<String>,
     pending_images: Vec<AttachedImage>,
     pending_referenced_threads: Vec<ReferencedThread>,
@@ -1755,6 +1757,7 @@ impl ChatWindow {
             pending_send: None,
             pending_harness_switch: None,
             mid_thread_model_warning: None,
+            prompt_link: Default::default(),
             pending_handoff: None,
             pending_images: Vec::new(),
             pending_referenced_threads: Vec::new(),
@@ -11755,6 +11758,7 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
+                    .children(self.render_prompt_link_banner(p, cx))
                     // Non-blocking warning when the user switches models mid-thread within the same harness
                     .when_some(self.mid_thread_model_warning.clone(), |col, warn| {
                         col.child(

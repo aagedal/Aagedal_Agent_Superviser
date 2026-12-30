@@ -17,6 +17,7 @@ mod format;
 mod learn;
 mod learn_view;
 mod main_window;
+mod prompt_link;
 mod settings;
 mod setup;
 mod theme;
@@ -276,6 +277,8 @@ fn main() {
     let app = gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit);
+    // `superviser://` prompt links: register before `run` so a link that launches the app is kept.
+    let prompt_links = crate::prompt_link::open::register(&app);
     // Reopening the app (e.g. clicking the app icon from Spotlight/Finder/Dock) brings up
     // the primary window for the active mode.
     app.on_reopen(|cx| {
@@ -701,6 +704,9 @@ fn main() {
                 }
             }))
             .detach();
+
+            // Prompt links queued before launch are handled after the first window starts opening.
+            crate::prompt_link::open::listen(prompt_links, cx);
         });
 }
 
