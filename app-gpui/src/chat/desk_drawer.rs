@@ -4421,6 +4421,8 @@ impl ChatWindow {
             let rel_sum = inspected.rel_path.clone();
             let rel_slides = inspected.rel_path.clone();
             let open_path = inspected.path.clone();
+            let preview_target = superviser_docs::is_previewable_document(&inspected.path)
+                .then(|| (inspected.path.clone(), inspected.rel_path.clone()));
             let doc_query = self
                 .desk_doc_search_input
                 .read(cx)
@@ -4465,16 +4467,38 @@ impl ChatWindow {
                                 .child("All documents"),
                         )
                         .child(
-                            Button::new("desk-doc-insp-open")
-                                .xsmall()
-                                .ghost()
-                                .label("Open ↗")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = presenter::open_path_in_os(&open_path) {
-                                        this.desk_error = Some(err);
-                                        cx.notify();
-                                    }
-                                })),
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .when_some(preview_target, |row, (path, rel)| {
+                                    row.child(
+                                        Button::new("desk-doc-insp-preview")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Eye)
+                                            .label("Preview")
+                                            .tooltip("Show the rendered document")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_document_preview(
+                                                    path.clone(),
+                                                    rel.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("desk-doc-insp-open")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Open ↗")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(err) = presenter::open_path_in_os(&open_path) {
+                                                this.desk_error = Some(err);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
                         ),
                 )
                 .child(
@@ -4878,6 +4902,8 @@ impl ChatWindow {
                 let rel_inspect = doc.rel_path.clone();
                 let inspect_path = doc.path.clone();
                 let open_path = doc.path.clone();
+                let preview_target = superviser_docs::is_previewable_document(&doc.path)
+                    .then(|| (doc.path.clone(), doc.rel_path.clone()));
                 let icon = match doc.kind {
                     DocumentKind::Pptx => IconName::Presentation,
                     DocumentKind::Spreadsheet | DocumentKind::Csv => IconName::FileSpreadsheet,
@@ -4967,6 +4993,26 @@ impl ChatWindow {
                                             );
                                         })),
                                 )
+                                .when_some(preview_target, |row, (path, rel)| {
+                                    row.child(
+                                        Button::new(SharedString::from(format!(
+                                            "desk-doc-preview-{idx}"
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Eye)
+                                        .label("Preview")
+                                        .tooltip("Show the rendered document")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_document_preview(
+                                                path.clone(),
+                                                rel.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                })
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "desk-doc-slides-{idx}"

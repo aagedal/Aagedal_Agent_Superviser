@@ -79,6 +79,7 @@ mod ask_user_card;
 mod command_palette;
 mod composer_ux;
 mod diff_review;
+mod doc_preview;
 mod file_viewer;
 mod html_preview;
 mod split_pane;
@@ -617,6 +618,8 @@ pub struct ChatWindow {
     project_apps: Vec<superviser_backend::ProjectApp>,
     project_apps_gen: u64,
     html_preview_host: std::rc::Rc<std::cell::RefCell<html_preview::NativeHtmlPreview>>,
+    /// A document preview owns the shared WebView this frame (see `doc_preview.rs`).
+    doc_preview_webview_active: bool,
     // Off-thread project scripts cache (avoids disk I/O during render())
     cached_discovered_scripts: HashMap<PathBuf, Vec<superviser_core::project::ProjectScript>>,
     scripts_discover_gen: u64,
@@ -1993,6 +1996,7 @@ impl ChatWindow {
             html_preview_host: std::rc::Rc::new(std::cell::RefCell::new(
                 html_preview::NativeHtmlPreview::new(),
             )),
+            doc_preview_webview_active: false,
             cached_discovered_scripts: HashMap::new(),
             scripts_discover_gen: 0,
             session_snapshot_cache: HashMap::new(),
@@ -8935,7 +8939,10 @@ impl Render for ChatWindow {
             && self.preview_target.as_ref().is_some_and(|t| t.is_web())
             && !self.preview_show_source
             && !any_modal_over_preview;
+        self.doc_preview_webview_active =
+            self.doc_preview_webview_wanted(show_unified_right_dock, any_modal_over_preview);
         if !preview_webview_active
+            && !self.doc_preview_webview_active
             && let Ok(mut host) = self.html_preview_host.try_borrow_mut()
         {
             host.hide();
@@ -12706,6 +12713,9 @@ impl Render for ChatWindow {
                 }
                 ActiveModal::ImageInspector(attached) => {
                     root.child(self.render_image_lightbox(&attached, p, window, cx))
+                }
+                ActiveModal::DocumentPreview(modal) => {
+                    root.child(self.render_document_preview_modal(&modal, p, is_dark, cx))
                 }
                 ActiveModal::StashDrawer => root,
             });
