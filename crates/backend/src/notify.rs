@@ -193,11 +193,13 @@ pub fn send_system_notification_to(
     critical: bool,
     target: Option<NotifyTarget>,
 ) {
-    let title = sanitize_notification_text(title, MAX_TITLE_CHARS);
+    // Broadcast mode masks before truncating, so a cut can't leave half a secret visible.
+    use crate::broadcast::shown;
+    let title = sanitize_notification_text(&shown(title), MAX_TITLE_CHARS);
     let subtitle = subtitle
-        .map(|s| sanitize_notification_text(s, MAX_SUBTITLE_CHARS))
+        .map(|s| sanitize_notification_text(&shown(s), MAX_SUBTITLE_CHARS))
         .filter(|s| !s.is_empty());
-    let body = sanitize_notification_text(body, MAX_BODY_CHARS);
+    let body = sanitize_notification_text(&shown(body), MAX_BODY_CHARS);
     if title.is_empty() && body.is_empty() {
         return;
     }

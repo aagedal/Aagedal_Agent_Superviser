@@ -8,6 +8,7 @@ pub mod agent;
 pub mod app_update_bg;
 pub mod attachments;
 pub mod automations;
+pub mod broadcast;
 pub mod checkpoints;
 pub mod docs;
 pub mod doctor;

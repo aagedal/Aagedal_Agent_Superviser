@@ -10893,8 +10893,33 @@ impl Render for ChatWindow {
                                                 .text_sm()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .truncate()
-                                                .child(active_title),
+                                                .child(crate::broadcast::shown_string(&active_title)),
                                         )
+                                        .when(crate::broadcast::on(), |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .id("broadcast-pill")
+                                                    .flex_shrink_0()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(p.warn.opacity(0.16))
+                                                    .border_1()
+                                                    .border_color(p.warn.opacity(0.5))
+                                                    .text_color(p.warn)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .child(Icon::new(IconName::EyeOff).size(px(11.0)))
+                                                    .child("Broadcasting")
+                                                    .tooltip(|w, cx| {
+                                                        Tooltip::new("Emails, IP addresses and keys are hidden on screen. Click to turn off.")
+                                                            .build(w, cx)
+                                                    })
+                                                    .on_click(|_, _, cx| crate::broadcast::set(false, cx)),
+                                            )
+                                        })
                                         .when_some(
                                             self.pending_approvals_by_session.iter().find_map(
                                                 |(sid, reqs)| {

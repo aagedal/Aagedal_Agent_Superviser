@@ -1074,7 +1074,8 @@ impl ChatWindow {
                     thought_preview(text)
                 }
             })
-            .filter(|s| s != "Thought");
+            .filter(|s| s != "Thought")
+            .map(|s| crate::broadcast::shown_string(&s));
         let has_preview = preview_snippet.is_some();
         let label_color = if is_live {
             p.accent
@@ -1220,7 +1221,7 @@ impl ChatWindow {
                         .text_xs()
                         .text_color(p.text.opacity(0.88))
                         .child(
-                            TextView::markdown(("md-thought", block_id), text.to_string())
+                            TextView::markdown(("md-thought", block_id), crate::broadcast::shown_string(text))
                                 .selectable(true),
                         ),
                 )
@@ -1581,7 +1582,7 @@ impl ChatWindow {
                                 .text_xs()
                                 .text_color(if is_open { p.text } else { p.muted })
                                 .truncate()
-                                .child(thought_preview(subject)),
+                                .child(crate::broadcast::shown_string(&thought_preview(subject))),
                         )
                     })
                     .when(is_open, |row| {
@@ -1615,7 +1616,7 @@ impl ChatWindow {
                                     .text_xs()
                                     .text_color(p.accent.opacity(if is_open { 1.0 } else { 0.85 }))
                                     .truncate()
-                                    .child(subject.clone()),
+                                    .child(crate::broadcast::shown_string(subject)),
                             )
                         })
                         .when(subject.is_empty(), |row| row.child(div().flex_1()))
@@ -1726,7 +1727,7 @@ impl ChatWindow {
                                     .font_family(crate::design::font::MONO)
                                     .child(self.render_explained_command(
                                         block_id,
-                                        subject,
+                                        &crate::broadcast::shown_string(subject),
                                         loaded_model_name,
                                         p,
                                         cx,
@@ -1889,7 +1890,7 @@ impl ChatWindow {
                                             .font_family(crate::design::font::MONO)
                                             .text_xs()
                                             .text_color(p.muted)
-                                            .child(out),
+                                            .child(crate::broadcast::shown_string(&out)),
                                     ),
                             )
                         })
@@ -2202,7 +2203,7 @@ impl ChatWindow {
                                             .when(is_folded, |d| {
                                                 d.max_h(px(176.0)).overflow_hidden()
                                             })
-                                            .child(text.clone()),
+                                            .child(crate::broadcast::shown_string(text)),
                                     )
                                     .when_some(fold_lines, |bubble, est_lines| {
                                         bubble.child(
@@ -2485,7 +2486,7 @@ impl ChatWindow {
                                     .w_full()
                                     .text_sm()
                                     .child(
-                                        TextView::markdown(("md-msg", block_id), text.clone())
+                                        TextView::markdown(("md-msg", block_id), crate::broadcast::shown_string(text))
                                             .selectable(true)
                                             .code_block_actions(make_code_block_actions(
                                                 block_id,
@@ -2512,7 +2513,7 @@ impl ChatWindow {
                                                 .child(
                                                     TextView::markdown(
                                                         ("md-msg-seg", seg_seed as usize),
-                                                        md.clone(),
+                                                        crate::broadcast::shown_string(md),
                                                     )
                                                         .selectable(true)
                                                         .code_block_actions(
@@ -3265,7 +3266,7 @@ impl ChatWindow {
                                 .text_xs()
                                 .text_color(p.muted)
                                 .child(
-                                    TextView::markdown(("md-compact", block_id), summary.clone())
+                                    TextView::markdown(("md-compact", block_id), crate::broadcast::shown_string(summary))
                                         .selectable(true)
                                         .code_block_actions(make_code_block_actions(
                                             block_id,
@@ -3321,7 +3322,7 @@ impl ChatWindow {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                TextView::markdown(("status-note", status_idx), status_md)
+                                TextView::markdown(("status-note", status_idx), crate::broadcast::shown_string(&status_md))
                                     .selectable(true),
                             ),
                     )

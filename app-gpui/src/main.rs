@@ -20,6 +20,7 @@ mod learn_view;
 mod main_window;
 mod memory_alert;
 mod native_notify;
+mod broadcast;
 mod link_registration;
 mod prompt_link;
 mod settings;
@@ -654,6 +655,7 @@ fn main() {
                             TrayAction::OpenChat(project) => open_chat(project, cx),
                             TrayAction::OpenSettings(tab) => open_settings(tab, cx),
                             TrayAction::OpenAutomations => crate::windows::open_automations(cx),
+                            TrayAction::ToggleBroadcast => crate::broadcast::set(!crate::broadcast::on(), cx),
                             TrayAction::OpenSetup => open_setup(cx),
                             TrayAction::OpenAbout => open_about(cx),
                             TrayAction::CopyApiUrl => {

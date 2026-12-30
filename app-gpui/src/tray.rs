@@ -36,6 +36,8 @@ pub enum TrayAction {
     StopVoiceLive,
     /// Install the downloaded update and relaunch.
     RestartToUpdate,
+    /// Turn broadcast mode (on-screen masking) on or off.
+    ToggleBroadcast,
     Quit,
 }
 
@@ -130,6 +132,7 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "stop-meeting" => Some(TrayAction::StopMeeting),
         "stop-voice-live" => Some(TrayAction::StopVoiceLive),
         "restart-to-update" => Some(TrayAction::RestartToUpdate),
+        "broadcast" => Some(TrayAction::ToggleBroadcast),
         _ => {
             if let Some(proj) = id.strip_prefix("chat:") {
                 Some(TrayAction::OpenChat(Some(proj.to_string())))
@@ -432,11 +435,14 @@ fn build_menu(app: &App) -> Result<Menu> {
             let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);
             let automations_item = MenuItem::with_id("automations", "Automations…", true, None);
             let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
+            let broadcast_item =
+                CheckMenuItem::with_id("broadcast", "Broadcast Mode", true, crate::broadcast::on(), None);
             menu.append_items(&[
                 &code_sub,
                 &chat_item,
                 &automations_item,
                 &settings_item,
+                &broadcast_item,
             ])?;
         }
         AppMode::Server => {
