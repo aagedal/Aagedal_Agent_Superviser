@@ -152,6 +152,9 @@ pub fn remove_partials_in(dir: &Path) {
             remove_partials_in(&path);
         } else if path.extension().is_some_and(|e| e == "part") {
             let _ = std::fs::remove_file(&path);
+            // A stale segment map would make the next download of this file trust ranges
+            // that are no longer on disk.
+            let _ = std::fs::remove_file(superviser_core::hub_segments::segments_path(&path));
         }
     }
 }
