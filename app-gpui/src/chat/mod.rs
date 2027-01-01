@@ -1374,6 +1374,7 @@ impl ChatWindow {
         // traffic that `ChatWindow` ignores).
         let mut rx = backend.app.bus.subscribe_filtered(
             superviser_backend::events::EventMask::STATUS
+                | superviser_backend::events::EventMask::PEERS
                 | superviser_backend::events::EventMask::LOAD_PROGRESS
                 | superviser_backend::events::EventMask::DISCOVERY
                 | superviser_backend::events::EventMask::PROJECTS

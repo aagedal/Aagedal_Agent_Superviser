@@ -200,6 +200,10 @@ pub fn start(backend: &Arc<Backend>, cx: &mut App) {
             if !app.turn_notifications().allows(alert.kind) {
                 continue;
             }
+            // A task from another machine: that machine tells its user.
+            if app.peer_tasks.is_incoming_session(&alert.session) {
+                continue;
+            }
             cx.update(|cx| {
                 let views = chat_views(cx);
                 let on_screen = sessions_on_screen(&views, cx);

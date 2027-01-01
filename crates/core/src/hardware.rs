@@ -1020,6 +1020,11 @@ fn sample_gpu_percent() -> Option<f32> {
     None
 }
 
+/// This machine's short name (`Mac-J0Y6L29KGP.local` → `Mac-J0Y6L29KGP`), as shown to other machines.
+pub fn local_host_name() -> String {
+    normalize_host_name(sysinfo::System::host_name().ok().as_deref())
+}
+
 fn normalize_host_name(raw: Option<&str>) -> String {
     let trimmed = raw.unwrap_or("").trim();
     let stripped = trimmed

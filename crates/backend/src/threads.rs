@@ -215,6 +215,9 @@ struct MirroredTurn {
     ts_secs: u64,
 }
 
+/// Title and `(role, text)` turns of a mirrored ACP thread.
+pub type MirroredTranscript = (Option<String>, Vec<(String, String)>);
+
 #[derive(Debug, Clone, Default)]
 struct MirroredThread {
     title: Option<String>,
@@ -229,7 +232,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn extract_message_text(content: &Value) -> String {
+pub(crate) fn extract_message_text(content: &Value) -> String {
     if let Some(s) = content.as_str() {
         return s.to_string();
     }
@@ -253,7 +256,7 @@ fn extract_message_text(content: &Value) -> String {
     String::new()
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
     } else {
@@ -500,6 +503,15 @@ impl ThreadCoordinator {
             .get(&(project_id.to_string(), session_id.to_string()))
             .map(|m| m.harness.clone())
             .filter(|h| !h.is_empty())
+    }
+
+    /// Title and `(role, text)` turns of a mirrored ACP thread.
+    pub fn mirrored_transcript(&self, project_id: &str, session_id: &str) -> Option<MirroredTranscript> {
+        self.acp_mirror
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(project_id.to_string(), session_id.to_string()))
+            .map(|m| (m.title.clone(), m.turns.iter().map(|t| (t.role.clone(), t.text.clone())).collect()))
     }
 
     /// Removes stored state for a deleted thread.
@@ -749,6 +761,7 @@ pub fn thread_tool_needs_approval(
                 policy != ApprovalPolicy::Never
             }
         }
+        name if crate::peer_tasks::is_machine_tool(name) => crate::peer_tasks::machine_tool_needs_approval(name),
         TOOL_THREAD_CREATE => {
             if cross_project {
                 // Creating a thread in another project crosses the project sandbox boundary:
@@ -1774,8 +1787,10 @@ pub async fn handle_threads_mcp_jsonrpc(
         }
         "ping" => mcp_ok(id, json!({})),
         "tools/list" => {
+            let machines_on = app.peers.is_running() && !app.peers.paired().is_empty();
             let tools: Vec<Value> = thread_tool_schemas_for(app)
                 .into_iter()
+                .chain(machines_on.then(crate::peer_tasks::machine_tool_schemas).into_iter().flatten())
                 .map(|t| {
                     json!({
                         "name": t["name"],
@@ -1794,6 +1809,18 @@ pub async fn handle_threads_mcp_jsonrpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let session_id = resolve_capability_session_id(app, &cap, &pid);
+            if crate::peer_tasks::is_machine_tool(tool_name) {
+                let mctx = crate::peer_tasks::MachineToolContext {
+                    project_id: cap.project_id.clone(),
+                    session_id,
+                    from_mcp: true,
+                    read_only: false,
+                };
+                return match crate::peer_tasks::execute_machine_tool(app, &mctx, tool_name, &args).await {
+                    Ok(text) => mcp_tool_text(id, text, false),
+                    Err(e) => mcp_tool_text(id, format!("{e:#}"), true),
+                };
+            }
             let ctx = ThreadToolContext {
                 project_id: cap.project_id.clone(),
                 session_id: session_id.clone(),

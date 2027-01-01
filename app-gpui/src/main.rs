@@ -637,6 +637,7 @@ fn main() {
                         | AppEvent::ProjectApp(_)
                         | AppEvent::Thread(_)
                         | AppEvent::LimitPause(_)
+                        | AppEvent::Peers
                         | AppEvent::Automations => false,
                     };
                     if refresh {
