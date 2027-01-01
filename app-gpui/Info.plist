@@ -43,6 +43,12 @@
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Agent Superviser finds your other machines running Agent Superviser on this network (Settings → Machines) so you can pair with them and use their models. Nothing is shared until you pair.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_superviser._tcp</string>
+    </array>
     <key>NSMicrophoneUsageDescription</key>
     <string>Agent Superviser uses your microphone for voice dictation in Chat and meeting recording in Desk mode to transcribe speech locally on your Mac.</string>
     <key>NSAudioCaptureUsageDescription</key>

@@ -25,6 +25,7 @@ pub mod memory_watch;
 pub mod notify;
 pub mod omni_duplex;
 pub mod paused_downloads;
+pub mod peers;
 pub mod pr_watch;
 pub mod project_apps;
 pub mod skills;

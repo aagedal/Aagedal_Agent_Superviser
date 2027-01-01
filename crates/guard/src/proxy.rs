@@ -370,6 +370,10 @@ struct AppState {
     /// Per-project scoped API keys (`project_id` -> key). Authenticating with a project key
     /// forcibly binds the request to that project's rules & judge even if `/projects/<id>` is omitted.
     project_keys: RwLock<HashMap<String, String>>,
+    /// Keys for model calls relayed from paired machines (key -> label such as "Peer · Big Box").
+    /// The machine that runs the tools checks the calls with its own guard, so relayed calls are
+    /// passed through unchecked here (no healing, no journal) and may only reach model endpoints.
+    relay_keys: RwLock<HashMap<String, String>>,
     upstreams: RwLock<Upstreams>,
     /// All compatible installed model aliases advertised on `/v1/models` (including unloaded ones
     /// that can be loaded on demand).
@@ -434,6 +438,7 @@ impl GuardServer {
             options,
             api_key,
             project_keys: RwLock::new(HashMap::new()),
+            relay_keys: RwLock::new(HashMap::new()),
             upstreams: RwLock::new(Upstreams::default()),
             available_models: RwLock::new(Vec::new()),
             reasoning: RwLock::new(ReasoningDefaults::default()),
@@ -567,6 +572,12 @@ impl GuardServer {
     }
 
     /// Replaces the per-project scoped API keys (`project_id` -> key).
+    /// Replaces the keys of model calls relayed from paired machines (key -> label shown in
+    /// stats). See [`AppState::relay_keys`].
+    pub fn set_relay_keys(&self, keys: HashMap<String, String>) {
+        *self.state.relay_keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
+    }
+
     pub fn set_project_keys(&self, keys: HashMap<String, String>) {
         *self.state.project_keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
     }
@@ -823,7 +834,30 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
 
     let expected = state.api_key.read().unwrap_or_else(|e| e.into_inner()).clone();
     let presented = presented_key(&parts.headers);
-    let bound_project_id: Option<String> = if let Some(expected) = expected {
+    let relay_label: Option<String> = presented.and_then(|key| {
+        let relays = state.relay_keys.read().unwrap_or_else(|e| e.into_inner());
+        let mut found = None;
+        for (k, label) in relays.iter() {
+            if same(key, k) {
+                found = Some(label.clone());
+            }
+        }
+        found
+    });
+    if let Some(label) = &relay_label {
+        tracker.set_project(Some(label.clone()));
+        let path_only = raw_path_and_query.split('?').next().unwrap_or(raw_path_and_query);
+        if !is_relay_path(&parts.method, path_only) {
+            return fail(
+                tracker,
+                StatusCode::FORBIDDEN,
+                "calls from other machines may only reach model endpoints",
+            );
+        }
+    }
+    let bound_project_id: Option<String> = if relay_label.is_some() {
+        None
+    } else if let Some(expected) = expected {
         if presented.is_some_and(|k| same(k, &expected)) {
             None
         } else if let Some(key) = presented {
@@ -1328,7 +1362,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         let judge_enabled = project.as_ref().and_then(|p| p.judge).unwrap_or(guard.1);
         if judge_enabled { guard.0.clone() } else { None }
     };
-    let guard = request_json.map(|r| {
+    let relayed = relay_label.is_some();
+    if relayed && busy.is_none() && request_json.is_some() {
+        busy = state.options.on_model_call.as_ref().map(|hook| hook(model.as_deref()));
+    }
+    let guard = request_json.filter(|_| !relayed).map(|r| {
         let mut guard = Guard::new(r, state.config.clone());
         if let Some(m) = &model {
             guard = guard.with_model_label(m.clone());
@@ -1553,6 +1591,23 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+/// The only endpoints a relayed call from a paired machine may reach (see [`AppState::relay_keys`]).
+fn is_relay_path(method: &Method, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    match *method {
+        Method::GET => path == "/v1/models",
+        Method::POST => matches!(
+            path,
+            "/v1/chat/completions"
+                | "/v1/completions"
+                | "/v1/messages"
+                | "/v1/messages/count_tokens"
+                | "/v1/responses"
+        ),
+        _ => false,
+    }
 }
 
 /// Returns true if `(method, norm_path)` is a guarded or safe model-server endpoint allowed
@@ -1843,6 +1898,32 @@ mod tests {
         assert!(text.contains("undeclared tool"), "{text}");
         assert!(text.contains(r#""finish_reason":"stop""#), "{text}");
         assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
+    /// Calls relayed from a paired machine pass through unchecked (that machine's guard checks
+    /// them), may only reach model endpoints, and stay bound to no project.
+    #[tokio::test]
+    async fn relayed_calls_pass_through_and_only_reach_model_endpoints() {
+        let reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n";
+        let server = guard_server(Some(fake_upstream(reply, "text/event-stream").await)).await;
+        server.set_relay_keys(HashMap::from([("relay-key".into(), "Peer · Big Box".into())]));
+        let client = reqwest::Client::new();
+        let url = format!("http://{}/v1/chat/completions", server.addr);
+        let relayed = client.post(&url).bearer_auth("relay-key").body(REQUEST).send().await.unwrap();
+        assert_eq!(relayed.status(), 200);
+        assert_eq!(relayed.headers()["x-seen-auth"], "Bearer upstream-key");
+        assert_eq!(relayed.text().await.unwrap(), reply);
+        // The same reply to a local client is checked.
+        let local = client.post(&url).bearer_auth("client-key").body(REQUEST).send().await.unwrap().text().await.unwrap();
+        assert!(local.contains("undeclared tool"), "{local}");
+        // Relay keys reach neither project paths nor other endpoints.
+        for path in ["/projects/p/v1/chat/completions", "/v1/superviser/policy", "/knowledge/mcp"] {
+            let denied = client.post(format!("http://{}{path}", server.addr)).bearer_auth("relay-key").body(REQUEST).send().await.unwrap();
+            assert_eq!(denied.status(), 403, "{path}");
+        }
+        server.set_relay_keys(HashMap::new());
+        let revoked = client.post(&url).bearer_auth("relay-key").body(REQUEST).send().await.unwrap();
+        assert_eq!(revoked.status(), 401);
     }
 
     /// A WARN call in a stream goes to the judge, and is replaced when the judge blocks it.

@@ -115,6 +115,8 @@ pub(super) const SEARCH_ITEMS: &[SearchItem] = &[
     item("Meeting capture", "meetings record calls system audio microphone", T::Speech, R::SpeechAdvanced, S::Always),
     // MCP tools
     item("MCP servers", "mcp tools servers integrations plugins connect", T::Mcp, R::None, S::Always),
+    // Machines
+    item("Machines on this network", "machines network lan pair pairing other computers peers discovery tailscale remote models delegate", T::Machines, R::None, S::Always),
     // Help
     item("Logs", "logs troubleshooting errors debug llama-server crash", T::Logs, R::None, S::Always),
     item("Version and updates", "version update about check for updates release download restart automatic", T::About, R::None, S::Always),

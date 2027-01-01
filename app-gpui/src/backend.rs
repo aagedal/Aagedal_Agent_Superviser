@@ -61,6 +61,11 @@ impl Backend {
                 superviser_backend::usage_limit::start_scheduler(app.clone()).abort_handle(),
             )
         };
+        // Settings → Machines (off by default): discovery, pairing and paired machines' models.
+        {
+            let peers_app = app.clone();
+            tokio.spawn(async move { peers_app.start_peers_if_enabled().await });
+        }
         // Opt-in "Delete old tool-call output": checks after startup, then runs about daily.
         {
             let _enter = tokio.enter();

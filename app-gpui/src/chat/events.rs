@@ -97,7 +97,7 @@ impl ChatWindow {
         }
 
         match event {
-            AppEvent::Status(_) | AppEvent::Judge => {
+            AppEvent::Status(_) | AppEvent::Judge | AppEvent::Peers => {
                 self.sync_selected_model();
                 cx.notify();
             }
@@ -2452,7 +2452,7 @@ impl ChatWindow {
     pub(super) fn model_name(&self, id: &str) -> String {
         self.backend
             .app
-            .find_installed(id)
+            .find_model(id)
             .map(|m| m.model.name)
             .unwrap_or_else(|| id.to_string())
     }

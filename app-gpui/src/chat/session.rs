@@ -2900,8 +2900,11 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // Check if a local model needs room before clearing composer / sending.
-        if !self.engine.is_subscription() {
+        // Check if a local model needs room before clearing composer / sending. Models on paired
+        // machines are loaded (or refused) there.
+        if !self.engine.is_subscription()
+            && !superviser_backend::peers::is_remote_model_id(&model_id)
+        {
             let loaded = self.backend.app.models();
             let is_running = loaded
                 .iter()

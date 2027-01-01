@@ -2,6 +2,14 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [Unreleased]
+
+### Machines (T3 Code–inspired, local first)
+- **Find and pair your other machines**: Settings → **Machines** (off by default) finds other Agent Superviser machines on the same network over mDNS (`_superviser._tcp`), or takes a typed address for networks like Tailscale. Before pairing, a machine only shows its name, version and whether it has a pairing code open. To pair, choose **Show code** on one machine and type the 6-digit code on the other. The code is checked with SPAKE2 over mutual TLS and tied to both machines' certificates, so a machine in the middle gets one guess instead of a million, and each side then pins the other's certificate fingerprint (shown next to each machine). Codes expire after 5 minutes or 5 tries. **Unpair** revokes a machine at once (#147).
+- **Each machine decides what the other may do here**, one way: **Use my loaded models**, **Load models here when asked**, and **Tasks** (Off / Ask each time / Allow). Everything starts off except what you choose when showing the code (#147).
+- **Use a paired machine's models**: Models a paired machine shares appear in the chat's model picker as `Name · Machine`, and to external harnesses as `alias@machine` on the guard's `/v1/models`. Calls go through a loopback tunnel to that machine over pinned mutual TLS. The tools still run here, and this machine's guard still checks every tool call. The other machine's guard passes relayed calls through without checking them again, limited to model endpoints, with the calls labeled `Peer · Name` in its stats (#147).
+- macOS asks once for **Local Network** access the first time Machines is turned on (`NSLocalNetworkUsageDescription`, `NSBonjourServices`) (#147).
+
 ## [1.3.0] - 2026-12-30
 
 ### Memory, Notifications & Updates (T3 Code Nightly–inspired)
