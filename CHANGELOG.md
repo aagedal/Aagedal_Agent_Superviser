@@ -10,6 +10,9 @@ All notable changes to **Agent Superviser** are documented in this file.
 - **Copy a thread from the command palette**: With a thread highlighted in the command palette, `⌘C` (`Ctrl+C` on Linux and Windows) copies its link, closes the palette and confirms with "Thread copied"; the footer shows the hint while a thread row is highlighted. Pasting the link into a composer attaches that thread as a reference chip, the same as dragging it in. Selected search text still copies as usual. The thread's row menu also has **Copy thread link**, and opening a `superviser://thread/<id>` link without a prompt now just opens that thread (#PR).
 - **Agents can see usage limits when you allow it**: Settings → General → Subscription limits → **Agents see usage limits** (off by default) gives agents a read-only `usage_limits` tool, next to the thread tools, on the built-in harness and, for ACP harnesses, over the threads MCP server. It reports each enabled subscription's 5-hour, weekly and provider-specific windows as used and left percent with the reset time, from the same reading as the toolbar's usage pill (cached for a minute). 99.75% used reads as 1% left, not 0%. Nothing is blocked or rerouted based on it. With the setting off, agents aren't offered the tool (#PR).
 
+### Settings
+- **Open the release notes from the version**: In Settings → About, clicking **Version x.y.z** opens that version's GitHub release page; a small copy button next to it copies the version (with a check when done). Builds without a release of their own (pre-release or `0.0.0`) keep the plain version text (#PR).
+
 ## [1.3.0] - 2026-12-30
 
 ### Memory, Notifications & Updates (T3 Code Nightly–inspired)

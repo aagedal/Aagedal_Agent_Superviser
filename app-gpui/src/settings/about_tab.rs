@@ -10,6 +10,17 @@ use super::*;
 
 const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
+/// The GitHub release page for `version`, or `None` for builds without a release of their own
+/// (unversioned `0.0.0` and pre-release/dev versions, whose pages don't exist).
+fn release_url(repo: &str, version: &str) -> Option<String> {
+    let version = version.trim().trim_start_matches('v');
+    let released = !version.is_empty()
+        && version != "0.0.0"
+        && !version.contains('-')
+        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    released.then(|| format!("{}/releases/tag/v{version}", repo.trim_end_matches('/')))
+}
+
 fn app_icon_image() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
     ICON.get_or_init(|| {
@@ -224,6 +235,63 @@ impl SettingsWindow {
                 open_folder_in_file_manager(&path);
             }
         }
+    }
+
+    /// "Version x.y.z": opens its GitHub release page, with a button that copies the version.
+    fn render_about_version(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let version = env!("CARGO_PKG_VERSION");
+        let label = format!("Version {version}");
+        let copied = self.about_version_copied;
+        h_flex()
+            .items_center()
+            .gap_0p5()
+            .map(|row| match release_url(REPO_URL, version) {
+                Some(url) => row.child(
+                    div()
+                        .id("about-version-release")
+                        .text_xs()
+                        .font_family(crate::design::font::MONO)
+                        .text_color(p.muted)
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(p.accent).underline())
+                        .tooltip(|w, cx| Tooltip::new("View release on GitHub").build(w, cx))
+                        .on_click(move |_, _, _| {
+                            if let Err(e) = files::open_url(&url) {
+                                tracing::warn!("opening the release page failed: {e:#}");
+                            }
+                        })
+                        .child(label),
+                ),
+                None => row.child(
+                    div()
+                        .text_xs()
+                        .font_family(crate::design::font::MONO)
+                        .text_color(p.muted)
+                        .child(label),
+                ),
+            })
+            .child(
+                Button::new("about-copy-version")
+                    .ghost()
+                    .xsmall()
+                    .icon(if copied { IconName::Check } else { IconName::Copy })
+                    .tooltip("Copy version")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(version.to_string()));
+                        this.about_version_copied = true;
+                        cx.notify();
+                        cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(2))
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.about_version_copied = false;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
+            )
     }
 
     fn about_system_info_text(&self) -> String {
@@ -753,13 +821,7 @@ impl SettingsWindow {
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child("Agent Superviser"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(crate::design::font::MONO)
-                                    .text_color(p.muted)
-                                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
-                            ),
+                            .child(self.render_about_version(p, cx)),
                     )
                     .child(
                         div()
@@ -902,5 +964,28 @@ impl SettingsWindow {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::release_url;
+
+    #[test]
+    fn version_links_to_its_release_page() {
+        let repo = "https://github.com/aagedal/Aagedal_Agent_Superviser";
+        assert_eq!(
+            release_url(repo, "1.3.0").as_deref(),
+            Some("https://github.com/aagedal/Aagedal_Agent_Superviser/releases/tag/v1.3.0")
+        );
+        assert_eq!(
+            release_url(&format!("{repo}/"), "v1.4.2").as_deref(),
+            Some("https://github.com/aagedal/Aagedal_Agent_Superviser/releases/tag/v1.4.2")
+        );
+        // Builds without a published release page of their own.
+        assert_eq!(release_url(repo, "0.0.0"), None);
+        assert_eq!(release_url(repo, "1.4.0-dev"), None);
+        assert_eq!(release_url(repo, ""), None);
+        assert_eq!(release_url(repo, "1..0"), None);
     }
 }
