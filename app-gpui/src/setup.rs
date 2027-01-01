@@ -717,7 +717,7 @@ impl SetupWindow {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if paused {
                                                     if let Err(e) =
-                                                        this.backend.app.resume_download(&pause_id)
+                                                        this.backend.resume_download(&pause_id)
                                                     {
                                                         this.error = Some(format!("{e:#}"));
                                                     }
