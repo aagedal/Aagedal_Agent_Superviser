@@ -5927,10 +5927,12 @@ mod transfer_tests {
         git(&a, &["init", "-q", "-b", "main"]);
         git(&a, &["config", "user.email", "t@example.com"]);
         git(&a, &["config", "user.name", "T"]);
+        // Windows runners set `core.autocrlf`; compare bytes as written.
+        git(&a, &["config", "core.autocrlf", "false"]);
         std::fs::write(a.join("f.txt"), "one\n").unwrap();
         git(&a, &["add", "."]);
         git(&a, &["commit", "-qm", "one"]);
-        git(&base, &["clone", "-q", a.to_str().unwrap(), b.to_str().unwrap()]);
+        git(&base, &["clone", "-q", "-c", "core.autocrlf=false", a.to_str().unwrap(), b.to_str().unwrap()]);
         // A: an unpushed commit (A has no remotes, so the bundle holds all of HEAD), an edit and a new file.
         std::fs::write(a.join("f.txt"), "two\n").unwrap();
         git(&a, &["commit", "-qam", "two"]);
