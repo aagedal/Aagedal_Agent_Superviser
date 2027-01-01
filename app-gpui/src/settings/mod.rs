@@ -5616,7 +5616,7 @@ impl SettingsWindow {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if dl.paused {
                                                     if let Err(e) =
-                                                        this.backend.app.resume_download(&pause_id)
+                                                        this.backend.resume_download(&pause_id)
                                                     {
                                                         this.set_notice(format!("{e:#}"), true, cx);
                                                     }

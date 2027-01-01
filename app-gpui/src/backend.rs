@@ -308,6 +308,13 @@ impl Backend {
             .map_err(|e| format!("{e:#}"))
     }
 
+    /// Resumes a paused download on Tokio (entered into runtime context so `tokio::spawn` works;
+    /// calling `app.resume_download` straight from a UI handler panics with no reactor running).
+    pub fn resume_download(&self, id: &str) -> anyhow::Result<()> {
+        let _guard = self.tokio.enter();
+        self.app.resume_download(id)
+    }
+
     /// Sets up a MoEShift model by reusing the already-downloaded GGUF shards of `source_id`.
     pub fn enable_moeshift_from_local(
         &self,
