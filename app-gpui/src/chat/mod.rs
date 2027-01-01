@@ -108,6 +108,7 @@ mod skill_expand;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
+mod thread_family_ui;
 mod thread_group_style;
 mod turn_stats;
 mod types;
@@ -537,6 +538,8 @@ pub struct ChatWindow {
     // Follow-up queue (distinct from mid-turn steering)
     queued_followups: Vec<QueuedFollowup>,
     queue_paused: bool,
+    /// "Send now" stopped this thread's turn: send the first queued follow-up once it ends.
+    send_queued_after_stop: Option<(String, String)>,
     // Turn checkpoints, Rewind menu, and inverse /undo /redo state
     checkpoints: HashSet<usize>,
     can_redo: bool,
@@ -1941,6 +1944,7 @@ impl ChatWindow {
             prompt_history_applying: false,
             queued_followups: Vec::new(),
             queue_paused: false,
+            send_queued_after_stop: None,
             checkpoints: HashSet::new(),
             can_redo: false,
             checkpoint_busy: false,
@@ -11041,6 +11045,7 @@ impl Render for ChatWindow {
                                                     })),
                                             )
                                         })
+                                        .children(self.render_thread_family_header(cx))
                                         .when(
                                             self.tool_visibility
                                                 != turn_folding::ToolCallVisibility::ShowAll,
@@ -11868,6 +11873,7 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
+                    .children(self.render_child_attention_banner(p, cx))
                     .children(self.render_limit_pause_banner(p, cx))
                     .children(self.render_prompt_link_banner(p, cx))
                     // Non-blocking warning when the user switches models mid-thread within the same harness
@@ -12635,6 +12641,11 @@ impl Render for ChatWindow {
                                             match undo.clone() {
                                                 ToastUndo::Archive(pid, sid) => {
                                                     this.archive_chat(pid, sid, false, window, cx);
+                                                }
+                                                ToastUndo::ArchiveTree(threads) => {
+                                                    for (pid, sid) in threads {
+                                                        this.archive_chat(pid, sid, false, window, cx);
+                                                    }
                                                 }
                                                 ToastUndo::Snooze(pid, sid) => {
                                                     this.snooze_chat(pid, sid, None, window, cx);

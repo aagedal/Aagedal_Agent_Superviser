@@ -358,7 +358,15 @@ impl ChatWindow {
             }
         }
         if query.is_empty() {
-            (order_sessions_tree(active), order_sessions_tree(archived))
+            let spawned_by = self.backend.app.chat_parents_snapshot();
+            // Grouped by project, a thread started from another project sits in its own group.
+            let same_project_only = self.sidebar_group_by_project
+                && self.filter_project.is_none()
+                && self.sidebar_filter == SidebarFilter::All;
+            (
+                order_sessions_tree(active, &spawned_by, same_project_only),
+                order_sessions_tree(archived, &spawned_by, same_project_only),
+            )
         } else {
             (
                 active.into_iter().map(|s| (s, 0)).collect(),
@@ -1865,6 +1873,22 @@ impl ChatWindow {
             let total = entries.len();
             if (mods.platform || mods.control) && !mods.shift && !mods.alt && key == "k" {
                 self.close_command_palette(window, cx);
+                return true;
+            }
+            // ⌘C / Ctrl+C copies the highlighted thread, unless search text is selected (then the
+            // field copies it as usual).
+            if (mods.platform || mods.control)
+                && !mods.shift
+                && !mods.alt
+                && key == "c"
+                && !self.command_palette_search_has_selection(cx)
+                && let Some(session_id) = command_palette::highlighted_thread(
+                    &entries,
+                    self.command_palette_selected,
+                )
+            {
+                self.close_command_palette(window, cx);
+                self.copy_thread_link(&session_id, cx);
                 return true;
             }
             if !mods.platform && !mods.control && !mods.alt {

@@ -505,6 +505,8 @@ pub(super) struct ThreadUiState {
 #[derive(Clone)]
 pub(super) enum ToastUndo {
     Archive(String, String),
+    /// A parent archived with the threads it started: undo restores them all.
+    ArchiveTree(Vec<(String, String)>),
     Snooze(String, String),
 }
 

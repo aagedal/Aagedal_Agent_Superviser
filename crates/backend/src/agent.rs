@@ -1278,6 +1278,7 @@ pub fn superviser_tool_replay_policy(name: &str, raw_args: &str) -> entropy::Rep
         | crate::pr_watch::TOOL_PR_CI_LOGS
         | crate::threads::TOOL_THREAD_LIST
         | crate::threads::TOOL_THREAD_READ
+        | crate::usage_tool::TOOL_USAGE_LIMITS
         | crate::automations::TOOL_AUTOMATION_LIST
         | crate::project_apps::TOOL_PROJECT_APP_LIST
         | crate::project_apps::TOOL_PROJECT_APP_STATE_READ => entropy::ReplayPolicy::Safe,
@@ -1977,6 +1978,20 @@ impl Chats {
         map.entry(chat.to_string())
             .or_insert_with(|| Arc::new(SessionManager::default()))
             .clone()
+    }
+
+    /// Registers a running turn without a model, for tests; returns its stop signal.
+    #[cfg(test)]
+    pub(crate) fn begin_turn_for_test(
+        &self,
+        chat: &str,
+        project: &str,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let (stopped, _, _) = self
+            .session_for(chat)
+            .begin_turn(chat, project)
+            .expect("begin test turn");
+        stopped
     }
 
     fn existing_session(&self, chat: &str) -> Option<Arc<SessionManager>> {

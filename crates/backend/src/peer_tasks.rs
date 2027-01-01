@@ -737,6 +737,7 @@ async fn start_incoming_inner(app: &Arc<App>, from_peer: &str, id: &str) -> anyh
     app.bus.emit(AppEvent::Thread(ThreadEvent::Created {
         project_id: t.project_id.clone(),
         session_id: sid,
+        parent_project_id: None,
         parent_session_id: None,
         title,
         harness: "builtin".into(),

@@ -984,31 +984,7 @@ impl ChatWindow {
                                         .xsmall()
                                         .label("Send next")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.queue_paused = false;
-                                            if !this.queued_followups.is_empty() {
-                                                let next = this.queued_followups.remove(0);
-                                                let backup = next.clone();
-                                                this.queued_dispatch_secrets = Some(next.secrets);
-                                                if !this.send_or_prompt_room(
-                                                    next.raw_text,
-                                                    next.display_text,
-                                                    next.prompt_text,
-                                                    next.images,
-                                                    next.referenced_threads,
-                                                    next.pasted_texts,
-                                                    next.quotes,
-                                                    next.active_skill,
-                                                    next.model_id,
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                ) {
-                                                    if this.pending_send.is_none() {
-                                                        this.queued_followups.insert(0, backup);
-                                                    }
-                                                    this.queue_paused = true;
-                                                }
-                                            }
+                                            this.dispatch_next_queued_followup(window, cx);
                                         })),
                                 )
                             })
@@ -1084,6 +1060,27 @@ impl ChatWindow {
                                 .disabled(i + 1 >= count)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.move_queued_followup(i, i + 1, cx);
+                                })),
+                        )
+                    })
+                    .when(self.busy, |row| {
+                        let tip = match self.send_now_route_for(i) {
+                            queue_reorder::SendNowRoute::Steer => {
+                                "Send this now: the running turn takes it as a steer"
+                            }
+                            queue_reorder::SendNowRoute::StopThenSend => {
+                                "Stop the current turn and send this next"
+                            }
+                        };
+                        row.child(
+                            Button::new(("send-now-queued-followup", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Send)
+                                .label("Send now")
+                                .tooltip(tip)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.send_queued_followup_now(i, window, cx);
                                 })),
                         )
                     })

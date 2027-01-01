@@ -163,7 +163,7 @@ impl SettingsWindow {
                 ))
                 .child(kit::section(
                     "Subscription limits",
-                    [self.limit_reset_row(p, cx)],
+                    [self.limit_reset_row(p, cx), self.agents_see_usage_row(p, cx)],
                     p,
                 ))
             })
@@ -547,6 +547,27 @@ impl SettingsWindow {
                 },
                 p,
             ),
+            p,
+        )
+    }
+
+    /// Lets agents read the subscription usage windows through the `usage_limits` thread tool.
+    fn agents_see_usage_row(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        kit::row(
+            "Agents see usage limits",
+            Some(
+                "Agents can read how much of each subscription's 5-hour and weekly allowance is used and when it resets, so they can pick an account with room left. Read-only; nothing is blocked."
+                    .into(),
+            ),
+            Switch::new("general-agents-see-usage-limits")
+                .checked(self.backend.app.agents_see_usage_limits())
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    if let Err(e) = this.backend.app.set_agents_see_usage_limits(*checked) {
+                        this.set_notice(format!("{e:#}"), true, cx);
+                    } else {
+                        cx.notify();
+                    }
+                })),
             p,
         )
     }

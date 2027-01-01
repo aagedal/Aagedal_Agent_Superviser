@@ -673,6 +673,8 @@ pub struct SettingsWindow {
     logs_detail_scroll: ScrollHandle,
     about_runtimes: about_tab::AboutRuntimeProbe,
     about_probing: bool,
+    /// The About tab's "Copy version" button shows a check for a moment.
+    about_version_copied: bool,
     about_probed: bool,
     about_probe_gen: u64,
     about_applying_update: bool,
@@ -1456,6 +1458,7 @@ impl SettingsWindow {
             logs_detail_scroll: ScrollHandle::new(),
             about_runtimes: about_tab::AboutRuntimeProbe::default(),
             about_probing: false,
+            about_version_copied: false,
             about_probed: false,
             about_probe_gen: 0,
             about_applying_update: false,

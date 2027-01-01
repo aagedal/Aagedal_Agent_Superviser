@@ -148,6 +148,11 @@ impl Paths {
         self.data.join("chat-worktrees.json")
     }
 
+    /// Which thread started each agent-created thread (`project/chat` → parent project + thread).
+    pub fn chat_parents(&self) -> PathBuf {
+        self.data.join("chat-parents.json")
+    }
+
     /// Custom user-assigned chat thread titles (`project/chat` → title).
     pub fn chat_titles(&self) -> PathBuf {
         self.data.join("chat-titles.json")

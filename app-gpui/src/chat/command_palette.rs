@@ -137,6 +137,22 @@ pub(super) fn command_palette_visual_row_index(
     visual_idx.saturating_sub(1)
 }
 
+/// The session id of the highlighted row when it is a thread.
+pub(super) fn highlighted_thread(entries: &[PaletteEntry], selected: usize) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    match &entries.get(selected.min(entries.len() - 1))?.action {
+        PaletteAction::OpenThread { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    }
+}
+
+/// `⌘C` on macOS, `Ctrl+C` elsewhere.
+fn copy_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") { "⌘C" } else { "Ctrl+C" }
+}
+
 fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
@@ -181,6 +197,11 @@ impl ChatWindow {
             s.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// Whether text is selected in the palette's search field.
+    pub(super) fn command_palette_search_has_selection(&self, cx: &App) -> bool {
+        !self.command_palette_search.read(cx).selected_range().is_empty()
     }
 
     pub(super) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1445,6 +1466,9 @@ impl ChatWindow {
             self.command_palette_selected.min(entries.len() - 1)
         };
         let view_close = cx.entity().downgrade();
+        let copy_hint = (highlighted_thread(&entries, selected).is_some()
+            && !self.command_palette_search_has_selection(cx))
+        .then(|| format!("{} copy thread", copy_shortcut_label()));
 
         crate::ui::modal_backdrop("command-palette-backdrop", is_dark, move |window, cx| {
             if let Some(view) = view_close.upgrade() {
@@ -1653,7 +1677,10 @@ impl ChatWindow {
                         .bg(p.bg.opacity(0.45))
                         .text_size(px(10.5))
                         .text_color(p.muted)
-                        .child("↑↓ navigate · ↵ run · Esc close")
+                        .child(match copy_hint {
+                            Some(hint) => format!("↑↓ navigate · ↵ run · {hint} · Esc close"),
+                            None => "↑↓ navigate · ↵ run · Esc close".to_string(),
+                        })
                         .child("> commands · # threads · @ projects · ! models"),
                 ),
         )
@@ -1675,6 +1702,24 @@ mod tests {
             action: PaletteAction::ToggleSidebar,
             score: 100,
         }
+    }
+
+    #[test]
+    fn copy_targets_only_a_highlighted_thread_row() {
+        let thread = PaletteEntry {
+            action: PaletteAction::OpenThread {
+                project_id: "p".into(),
+                session_id: "s1".into(),
+                engine: ChatEngine::Builtin,
+            },
+            ..mk_entry("Thread", false)
+        };
+        let entries = vec![mk_entry("Action", false), thread];
+        assert_eq!(highlighted_thread(&entries, 1).as_deref(), Some("s1"));
+        // Past the end clamps to the last row, like Enter.
+        assert_eq!(highlighted_thread(&entries, 9).as_deref(), Some("s1"));
+        assert_eq!(highlighted_thread(&entries, 0), None);
+        assert_eq!(highlighted_thread(&[], 0), None);
     }
 
     #[test]

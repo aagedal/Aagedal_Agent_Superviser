@@ -651,6 +651,10 @@ pub struct Settings {
     /// (default: resume automatically once the limit resets).
     #[serde(default)]
     pub limit_reset_action: crate::usage_limit::LimitResetAction,
+    /// Let agents read subscription usage windows (used %, reset time) through the read-only
+    /// `usage_limits` thread tool. Off by default.
+    #[serde(default)]
+    pub agents_see_usage_limits: bool,
     /// Whether finished replies show the per-turn token stats footer (default: on).
     #[serde(default = "default_true")]
     pub show_turn_stats: bool,
@@ -749,6 +753,7 @@ impl Default for Settings {
             turn_notifications: crate::notify::TurnNotifications::default(),
             limit_reset_action: crate::usage_limit::LimitResetAction::default(),
             show_turn_stats: true,
+            agents_see_usage_limits: false,
             download_connections: default_download_connections(),
             pr_system_notifications: false,
             pr_notify_when_unfocused: true,
@@ -1519,6 +1524,8 @@ pub struct App {
     pinned_chats: Mutex<BTreeSet<String>>,
     /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
     chat_worktrees: Mutex<HashMap<String, ChatWorktree>>,
+    /// Which thread started each agent-created thread, keyed by the child's `project/chat`.
+    pub(crate) chat_parents: Mutex<HashMap<String, crate::thread_family::ChatParentLink>>,
     /// Custom user-assigned chat thread titles, keyed by `project/chat`.
     chat_titles: Mutex<Arc<HashMap<String, String>>>,
     /// Persisted per-model decode speed & tokens-per-task stats, keyed by model ID (or `sub:<provider>:<family>`).
@@ -2102,6 +2109,7 @@ impl App {
             limit_pauses: crate::usage_limit::LimitPauses::load(paths.limit_pauses()),
             pinned_chats: Mutex::new(load_json_or_backup(&paths.pinned_chats(), "pinned_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
+            chat_parents: Mutex::new(load_json_or_backup(&paths.chat_parents(), "chat-parents.json")),
             chat_titles: Mutex::new(Arc::new(load_json_or_backup(
                 &paths.chat_titles(),
                 "chat_titles.json",
@@ -9783,6 +9791,7 @@ impl App {
         self.set_chat_model(project, chat, None)?;
         self.set_chat_title(project, chat, None)?;
         self.set_chat_worktree(project, chat, None)?;
+        self.forget_chat_links(project, chat)?;
         self.set_chat_pinned(project, chat, false)?;
         self.set_chat_archived(project, chat, false)
     }
@@ -9997,6 +10006,9 @@ impl App {
         self.checkpoints.delete_project(project_root.as_deref(), id);
         self.subagents.delete_project(id);
         self.threads.forget_project(id);
+        if let Err(e) = self.forget_project_links(id) {
+            tracing::warn!("couldn't drop thread parent links for removed project {id}: {e:#}");
+        }
         self.mcp_caps.revoke_project(id);
         self.knowledge.citations.delete_project(id);
         self.turn_stats.delete_project(id);

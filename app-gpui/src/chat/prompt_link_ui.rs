@@ -234,7 +234,46 @@ impl ChatWindow {
         if !self.open_thread_by_id(thread_id, window, cx) {
             return false;
         }
+        if prompt.is_empty() {
+            // A bare thread link only opens the thread.
+            if !warnings.is_empty() {
+                self.show_toast(warnings.join(" "), None, cx);
+            }
+            return true;
+        }
         self.prefill_from_prompt_link(prompt.to_string(), warnings.to_vec(), window, cx);
+        true
+    }
+
+    /// Copies a `superviser://thread/<id>` link. Pasting it into a composer attaches the thread
+    /// as a reference; opening it elsewhere opens the thread.
+    pub(super) fn copy_thread_link(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        let url = prompt_link::build_thread_open_link(thread_id);
+        if prompt_link::thread_open_link_id(&url).is_none() {
+            self.show_toast("This thread can't be copied as a link.".into(), None, cx);
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.show_toast("Thread copied".into(), None, cx);
+    }
+
+    /// A pasted thread link for a listed thread becomes a thread reference in the composer.
+    pub(super) fn attach_pasted_thread_link(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(id) = prompt_link::thread_open_link_id(text) else {
+            return false;
+        };
+        let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
+            return false;
+        };
+        let thread = ReferencedThread {
+            project_id: s.project_id.clone(),
+            project_name: s.project_name.clone(),
+            session_id: s.id.clone(),
+            title: self.display_session_title(s),
+            harness: s.engine.harness_key().to_string(),
+            worktree_branch: s.worktree_branch.clone(),
+        };
+        self.attach_referenced_thread(thread, cx);
         true
     }
 
