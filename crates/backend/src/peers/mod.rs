@@ -117,6 +117,34 @@ pub struct PairedPeer {
     /// What this machine lets it do.
     #[serde(default)]
     pub grants: PeerGrants,
+    /// How often tasks go there when no machine is named.
+    #[serde(default)]
+    pub preference: PeerPreference,
+}
+
+/// How often a paired machine is picked for tasks when no machine is named.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerPreference {
+    Prefer,
+    #[default]
+    Normal,
+    LessOften,
+    /// Only when named.
+    ManualOnly,
+}
+
+impl PeerPreference {
+    pub const ALL: [Self; 4] = [Self::Prefer, Self::Normal, Self::LessOften, Self::ManualOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prefer => "Prefer",
+            Self::Normal => "Normal",
+            Self::LessOften => "Less often",
+            Self::ManualOnly => "Only when named",
+        }
+    }
 }
 
 /// A machine seen over mDNS.
@@ -144,6 +172,12 @@ pub struct PeerInfo {
     /// Model calls in flight there.
     #[serde(default)]
     pub busy_calls: usize,
+    /// Whether any model is loaded there (tasks run on its own models).
+    #[serde(default)]
+    pub has_loaded_model: bool,
+    /// Tasks from other machines running there.
+    #[serde(default)]
+    pub tasks_running: usize,
     /// Models the asking machine may use there (empty without the models grant).
     #[serde(default)]
     pub models: Vec<PeerModel>,
@@ -256,7 +290,7 @@ pub struct Peers {
     inner: Mutex<Inner>,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -278,7 +312,7 @@ pub fn is_remote_model_id(id: &str) -> bool {
     id.starts_with(MODEL_PREFIX)
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let mut bytes = [0u8; 24];
     let _ = getrandom::fill(&mut bytes);
     identity::hex(&bytes)
@@ -433,6 +467,16 @@ impl Peers {
         let mut inner = self.lock();
         if let Some(p) = inner.paired.iter_mut().find(|p| p.id == id) {
             p.grants = grants;
+        }
+        let paired = inner.paired.clone();
+        drop(inner);
+        self.save(&paired);
+    }
+
+    pub fn set_preference(&self, id: &str, preference: PeerPreference) {
+        let mut inner = self.lock();
+        if let Some(p) = inner.paired.iter_mut().find(|p| p.id == id) {
+            p.preference = preference;
         }
         let paired = inner.paired.clone();
         drop(inner);
@@ -602,6 +646,7 @@ impl Peers {
             addresses: Vec::new(),
             paired_at: now_secs(),
             grants,
+            preference: PeerPreference::default(),
         };
         inner.window = None;
         inner.pending.clear();
@@ -777,6 +822,7 @@ impl Peers {
         // Keep grants from an earlier pairing with the same machine.
         if let Some(old) = self.paired_peer(&peer.id).filter(|o| o.fingerprint == peer.fingerprint) {
             peer.grants = old.grants;
+            peer.preference = old.preference;
         }
         self.upsert_paired(peer.clone());
         Ok(peer)
@@ -861,6 +907,9 @@ async fn poll_loop(app: Arc<crate::state::App>) {
         }
         if changed {
             app.peers_changed().await;
+        }
+        if crate::peer_tasks::tick(&app).await {
+            app.bus.emit(crate::events::AppEvent::Peers);
         }
         tokio::time::sleep(POLL_EVERY).await;
     }

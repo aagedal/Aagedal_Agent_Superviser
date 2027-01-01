@@ -5713,3 +5713,251 @@ github.com
         assert_eq!(ranked[3].author, "");
     }
 }
+
+// ---- Moving work between paired machines (Settings → Machines) ----
+
+/// Largest bundle or patch sent to or accepted from another machine.
+pub const MAX_TRANSFER_BYTES: u64 = 50 << 20;
+
+/// What a task sent to another machine carries so it starts where this checkout is.
+#[derive(Debug, Clone, Default)]
+pub struct ChangeSet {
+    /// `HEAD` here; the other machine starts its worktree at this commit.
+    pub base_commit: String,
+    /// Commits the remotes don't have (all of `HEAD` when there are no remotes), as a Git bundle.
+    pub bundle: Option<Vec<u8>>,
+    /// Uncommitted edits and new (not ignored) files, as a binary diff against `base_commit`.
+    pub patch: Option<Vec<u8>>,
+}
+
+async fn run_output_env(
+    args: &[&str],
+    cwd: &Path,
+    envs: &[(&str, &Path)],
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
+    check_repo_git_config_safe(cwd)?;
+    let mut cmd = host_command("git", cwd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let child = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting `git`")?;
+    wait_output_bounded(child, "git", args, timeout).await
+}
+
+fn ok_or_stderr(out: std::process::Output, what: &str) -> anyhow::Result<std::process::Output> {
+    if out.status.success() {
+        Ok(out)
+    } else {
+        bail!("{what}: {}", String::from_utf8_lossy(&out.stderr).trim())
+    }
+}
+
+fn read_capped(path: &Path, what: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if len > MAX_TRANSFER_BYTES {
+        bail!(
+            "{what} is {} MB, more than the {} MB limit. Push your branch first so the other machine can fetch it.",
+            len >> 20,
+            MAX_TRANSFER_BYTES >> 20
+        );
+    }
+    let bytes = std::fs::read(path).unwrap_or_default();
+    Ok((!bytes.is_empty()).then_some(bytes))
+}
+
+/// `git remote get-url origin`, if there is one.
+pub async fn remote_origin_url(root: &Path) -> Option<String> {
+    let out = run_output("git", &["remote", "get-url", "origin"], root, Duration::from_secs(5)).await.ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// `git@github.com:Owner/Repo.git`, `https://github.com/owner/repo` → `github.com/owner/repo`.
+pub fn normalize_remote_url(url: &str) -> String {
+    let mut u = url.trim().to_ascii_lowercase();
+    for prefix in ["https://", "http://", "ssh://", "git://"] {
+        if let Some(rest) = u.strip_prefix(prefix) {
+            u = rest.to_string();
+        }
+    }
+    if let Some((_, rest)) = u.split_once('@') {
+        u = rest.to_string();
+    }
+    if let Some((host, path)) = u.split_once(':')
+        && !path.starts_with(|c: char| c.is_ascii_digit())
+    {
+        u = format!("{host}/{path}");
+    }
+    u.trim_end_matches('/').trim_end_matches(".git").to_string()
+}
+
+pub async fn commit_exists(root: &Path, sha: &str) -> bool {
+    if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let spec = format!("{sha}^{{commit}}");
+    run_output("git", &["cat-file", "-e", &spec], root, Duration::from_secs(5)).await.is_ok_and(|o| o.status.success())
+}
+
+/// Collects `HEAD`, unpushed commits and uncommitted changes of `root` without touching its
+/// index or working tree (a throwaway index in `scratch` stages the new files).
+pub async fn collect_changes(root: &Path, scratch: &Path) -> anyhow::Result<ChangeSet> {
+    let head = ok_or_stderr(run_output("git", &["rev-parse", "HEAD"], root, GIT_TIMEOUT).await?, "This project has no commit yet")?;
+    let base_commit = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    std::fs::create_dir_all(scratch)?;
+    let nonce = short_branch_nonce(8);
+
+    // Commits the remotes don't have.
+    let count = run_output("git", &["rev-list", "--count", "HEAD", "--not", "--remotes"], root, GIT_TIMEOUT)
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let bundle = if count > 0 {
+        let path = scratch.join(format!("out-{nonce}.bundle"));
+        let path_s = path.to_string_lossy().to_string();
+        let out = run_output("git", &["bundle", "create", &path_s, "HEAD", "--not", "--remotes"], root, GIT_TIMEOUT).await?;
+        let res = ok_or_stderr(out, "Couldn't bundle the unpushed commits").and_then(|_| read_capped(&path, "The unpushed history"));
+        let _ = std::fs::remove_file(&path);
+        res?
+    } else {
+        None
+    };
+
+    // Uncommitted edits and new files, via a temporary index.
+    let index = scratch.join(format!("index-{nonce}"));
+    let patch_path = scratch.join(format!("out-{nonce}.patch"));
+    let envs = [("GIT_INDEX_FILE", index.as_path())];
+    let patch = async {
+        ok_or_stderr(run_output_env(&["read-tree", "HEAD"], root, &envs, GIT_TIMEOUT).await?, "git read-tree")?;
+        ok_or_stderr(run_output_env(&["add", "-A"], root, &envs, GIT_TIMEOUT).await?, "Couldn't collect changes")?;
+        let output_arg = format!("--output={}", patch_path.to_string_lossy());
+        ok_or_stderr(
+            run_output_env(&["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", &output_arg, "HEAD"], root, &envs, GIT_TIMEOUT).await?,
+            "Couldn't diff changes",
+        )?;
+        read_capped(&patch_path, "The uncommitted changes")
+    }
+    .await;
+    let _ = std::fs::remove_file(&index);
+    let _ = std::fs::remove_file(&patch_path);
+    Ok(ChangeSet { base_commit, bundle, patch: patch? })
+}
+
+/// Fetches the commits in a bundle from another machine into `root` (verified first), under
+/// `refs/superviser/peer/<name>` so they stay reachable for the task's worktree.
+pub async fn import_bundle(root: &Path, bundle: &Path, ref_name: &str) -> anyhow::Result<()> {
+    let b = bundle.to_string_lossy().to_string();
+    ok_or_stderr(
+        run_output("git", &["bundle", "verify", "--quiet", &b], root, GIT_TIMEOUT).await?,
+        "The other machine's commits build on history this copy doesn't have; push the branch there first",
+    )?;
+    let refspec = format!("+HEAD:refs/superviser/peer/{}", slugify_branch_name(ref_name));
+    ok_or_stderr(run_output("git", &["fetch", "--no-tags", &b, &refspec], root, GIT_TIMEOUT).await?, "Couldn't import the commits")?;
+    Ok(())
+}
+
+/// Applies a binary patch in `root`. With `three_way`, falls back to a 3-way merge and leaves
+/// conflict markers, as `git apply --3way` does.
+pub async fn apply_patch(root: &Path, patch: &Path, three_way: bool) -> anyhow::Result<()> {
+    let p = patch.to_string_lossy().to_string();
+    let mut args = vec!["apply", "--binary", "--whitespace=nowarn"];
+    if three_way {
+        args.push("--3way");
+    }
+    args.push(&p);
+    ok_or_stderr(run_output("git", &args, root, GIT_TIMEOUT).await?, "The changes don't apply cleanly")?;
+    Ok(())
+}
+
+/// Everything in the worktree at `root` since `base` (commits, edits and new files) as a binary
+/// diff, written to `out`. Stages everything in that worktree's own index.
+pub async fn diff_since(root: &Path, base: &str, out: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    ok_or_stderr(run_output("git", &["add", "-A"], root, GIT_TIMEOUT).await?, "Couldn't stage the result")?;
+    let output_arg = format!("--output={}", out.to_string_lossy());
+    ok_or_stderr(
+        run_output("git", &["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", &output_arg, base], root, GIT_TIMEOUT).await?,
+        "Couldn't diff the result",
+    )?;
+    let res = read_capped(out, "The result");
+    let _ = std::fs::remove_file(out);
+    res
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_remote_urls() {
+        for url in [
+            "git@github.com:Owner/Repo.git",
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo.git/",
+            "ssh://git@github.com/owner/repo.git",
+        ] {
+            assert_eq!(normalize_remote_url(url), "github.com/owner/repo", "{url}");
+        }
+        assert_eq!(normalize_remote_url("ssh://git@host:2222/x/y.git"), "host:2222/x/y");
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
+    }
+
+    /// A change set from one clone applies in another: unpushed commits via the bundle, edits
+    /// and new files via the patch, and the result diff comes back.
+    #[tokio::test]
+    async fn changes_travel_between_clones() {
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("git-transfer-{}-{}", std::process::id(), short_branch_nonce(6)));
+        let (a, b, scratch) = (base.join("a"), base.join("b"), base.join("scratch"));
+        std::fs::create_dir_all(&a).unwrap();
+        git(&a, &["init", "-q", "-b", "main"]);
+        git(&a, &["config", "user.email", "t@example.com"]);
+        git(&a, &["config", "user.name", "T"]);
+        std::fs::write(a.join("f.txt"), "one\n").unwrap();
+        git(&a, &["add", "."]);
+        git(&a, &["commit", "-qm", "one"]);
+        git(&base, &["clone", "-q", a.to_str().unwrap(), b.to_str().unwrap()]);
+        // A: an unpushed commit (A has no remotes, so the bundle holds all of HEAD), an edit and a new file.
+        std::fs::write(a.join("f.txt"), "two\n").unwrap();
+        git(&a, &["commit", "-qam", "two"]);
+        std::fs::write(a.join("f.txt"), "three\n").unwrap();
+        std::fs::write(a.join("new.txt"), "new\n").unwrap();
+        let set = collect_changes(&a, &scratch).await.unwrap();
+        assert!(set.bundle.is_some() && set.patch.is_some());
+        // A's own index is untouched.
+        let st = std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(&a).output().unwrap();
+        assert!(String::from_utf8_lossy(&st.stdout).contains("?? new.txt"));
+
+        assert!(!commit_exists(&b, &set.base_commit).await);
+        let bundle = scratch.join("in.bundle");
+        std::fs::write(&bundle, set.bundle.unwrap()).unwrap();
+        import_bundle(&b, &bundle, "task-1").await.unwrap();
+        assert!(commit_exists(&b, &set.base_commit).await);
+        git(&b, &["checkout", "-q", &set.base_commit]);
+        let patch = scratch.join("in.patch");
+        std::fs::write(&patch, set.patch.unwrap()).unwrap();
+        apply_patch(&b, &patch, false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("f.txt")).unwrap(), "three\n");
+        assert_eq!(std::fs::read_to_string(b.join("new.txt")).unwrap(), "new\n");
+
+        // The result diff since the base carries everything back.
+        let result = diff_since(&b, &set.base_commit, &scratch.join("result.patch")).await.unwrap().unwrap();
+        let text = String::from_utf8_lossy(&result);
+        assert!(text.contains("+three") && text.contains("new.txt"), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

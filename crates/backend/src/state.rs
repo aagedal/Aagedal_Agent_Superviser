@@ -1468,6 +1468,8 @@ pub struct App {
     pub discovery: Mutex<Discovery>,
     /// Other Agent Superviser machines: discovery, pairing, peer API and their models.
     pub peers: Arc<crate::peers::Peers>,
+    /// Tasks sent to and from paired machines.
+    pub peer_tasks: Arc<crate::peer_tasks::PeerTasks>,
     /// Cached result of [`App::installed`] so UI `render()` calls never walk `paths.models()` per frame.
     installed_cache: Mutex<Option<Vec<InstalledModel>>>,
     /// Cached result of [`App::judge_installed`] so UI `render()` calls never read the judge manifest per frame.
@@ -2076,6 +2078,7 @@ impl App {
             )),
             discovery: Mutex::new(Discovery::default()),
             peers: Arc::new(crate::peers::Peers::new(&paths)),
+            peer_tasks: Arc::new(crate::peer_tasks::PeerTasks::new(&paths)),
             installed_cache: Mutex::new(None),
             judge_installed_cache: Mutex::new(None),
             installed_cache_gen: AtomicU64::new(0),
@@ -3735,7 +3738,11 @@ impl App {
         settings
             .projects
             .iter()
-            .map(|p| crate::peers::PeerProject { id: p.id.clone(), name: p.name.clone(), remote: None })
+            .map(|p| crate::peers::PeerProject {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                remote: crate::peer_tasks::origin_remote(p.main()),
+            })
             .collect()
     }
 

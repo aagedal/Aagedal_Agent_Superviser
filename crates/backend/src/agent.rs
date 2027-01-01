@@ -1016,6 +1016,18 @@ pub fn estimate_prompt_context_breakdown(
             system_prompt.push_str(&thread_provider.prompt_guidance());
             extra_tools.push(thread_provider as Arc<dyn ToolProvider>);
 
+            let machine_provider = Arc::new(crate::peer_tasks::MachineToolProvider::new(
+                app,
+                crate::peer_tasks::MachineToolContext {
+                    project_id: project.id.clone(),
+                    session_id: chat_id.unwrap_or_default().to_string(),
+                    from_mcp: false,
+                    read_only: effective_read_only,
+                },
+            ));
+            system_prompt.push_str(&machine_provider.prompt_guidance());
+            extra_tools.push(machine_provider as Arc<dyn ToolProvider>);
+
             let automation_provider = Arc::new(crate::automations::AutomationToolProvider::new(
                 app,
                 crate::automations::AutomationToolContext {
@@ -5060,6 +5072,21 @@ async fn run_project_turn(
         provider
     });
 
+    // Tasks for the user's other machines (listed only while Settings → Machines is on).
+    let machine_provider = attach_host_tools.then(|| {
+        let provider = Arc::new(crate::peer_tasks::MachineToolProvider::new(
+            app,
+            crate::peer_tasks::MachineToolContext {
+                project_id: project.id.clone(),
+                session_id: chat.id.clone(),
+                from_mcp: false,
+                read_only: effective_read_only,
+            },
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        provider
+    });
+
     // Host-side scheduled automations management tools (read-only in Plan/ReadOnly mode).
     let automation_provider = attach_host_tools.then(|| {
         let provider = Arc::new(crate::automations::AutomationToolProvider::new(
@@ -5234,6 +5261,9 @@ async fn run_project_turn(
     }
     if let Some(tp) = &thread_provider {
         system_prompt.push_str(&tp.prompt_guidance());
+    }
+    if let Some(mp) = &machine_provider {
+        system_prompt.push_str(&mp.prompt_guidance());
     }
     if let Some(ap) = &automation_provider {
         system_prompt.push_str(&ap.prompt_guidance());
