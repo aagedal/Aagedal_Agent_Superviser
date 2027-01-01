@@ -117,6 +117,7 @@ pub async fn pair(identity: &Identity, my_name: &str, address: &str, code: &str)
         addresses: vec![address.to_string()],
         paired_at: super::now_secs(),
         grants: PeerGrants::default(),
+        preference: Default::default(),
     })
 }
 
@@ -137,7 +138,7 @@ pub async fn fetch_info(client: &reqwest::Client, address: &str) -> anyhow::Resu
     Ok(info)
 }
 
-fn short_error(e: &reqwest::Error) -> String {
+pub(crate) fn short_error(e: &reqwest::Error) -> String {
     let text = format!("{e:#}");
     if text.contains("certificate changed") {
         "its certificate changed since pairing; pair it again".into()

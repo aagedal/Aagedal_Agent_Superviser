@@ -44,6 +44,7 @@ pub(super) enum PaletteAction {
     ExportTranscriptMarkdown,
     ExportTranscriptJson,
     HandoffThread,
+    ContinueOnMachine(String),
     FreshReview,
     RunDoctor,
     ToggleEditMode,
@@ -613,6 +614,23 @@ impl ChatWindow {
                     PaletteAction::HandoffThread,
                     824,
                 );
+            }
+            if self.active_session.is_some() && !self.blocks.is_empty() && self.backend.app.peers.is_running() {
+                for v in self.backend.app.peers.views() {
+                    let takes = v.live.online
+                        && v.live.info.as_ref().is_some_and(|i| i.grants.tasks != superviser_backend::peers::TaskGrant::Off);
+                    if takes {
+                        push_action(
+                            &format!("Continue on {}", v.peer.name),
+                            Some("Send this thread, its commits and uncommitted changes to carry on there"),
+                            None,
+                            IconName::Monitor,
+                            "continue handoff machine move another computer delegate",
+                            PaletteAction::ContinueOnMachine(v.peer.id.clone()),
+                            823,
+                        );
+                    }
+                }
             }
             let next_edit_lbl = match self.effective_edit_mode() {
                 EditMode::Replace => "Switch edit mode → Hashline",
@@ -1222,6 +1240,9 @@ impl ChatWindow {
             PaletteAction::ExportTranscriptJson => {
                 self.export_current_chat(superviser_backend::agent::ChatExportFormat::Json, None, cx);
                 self.focus_composer(window, cx);
+            }
+            PaletteAction::ContinueOnMachine(peer_id) => {
+                self.continue_on_machine(peer_id.clone(), cx);
             }
             PaletteAction::HandoffThread => {
                 self.handoff_current_chat("", window, cx);

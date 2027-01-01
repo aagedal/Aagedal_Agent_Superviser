@@ -4,8 +4,9 @@
 
 use gpui_kit::AnyElement;
 use gpui_kit::component::switch::Switch;
+use superviser_backend::peer_tasks::{self, IncomingTask, OutgoingTask, TaskState};
 use superviser_backend::peers::{
-    DiscoveredPeer, PeerGrants, PeerSettings, PeerView, TaskGrant, identity::display_fingerprint,
+    DiscoveredPeer, PeerGrants, PeerPreference, PeerSettings, PeerView, TaskGrant, identity::display_fingerprint,
 };
 
 use super::kit;
@@ -206,7 +207,7 @@ impl SettingsWindow {
             .gap_6()
             .child(kit::page_header(
                 "Machines",
-                "Pair your other computers running Agent Superviser to use their models from here. Nothing is shared until two machines pair, and each machine decides what the other may do.",
+                "Pair your other computers running Agent Superviser to use their models and send them tasks. Nothing is shared until two machines pair, and each machine decides what the other may do.",
                 p,
             ))
             .child(kit::section("This machine", this_machine, p));
@@ -220,7 +221,182 @@ impl SettingsWindow {
         } else {
             views.iter().enumerate().map(|(i, v)| self.render_paired_row(i, v, running, p, cx)).collect()
         };
-        page.child(kit::section("Paired machines", paired_rows, p))
+        page = page.child(kit::section("Paired machines", paired_rows, p));
+        let incoming = app.peer_tasks.incoming();
+        let outgoing = app.peer_tasks.outgoing();
+        if !incoming.is_empty() || !outgoing.is_empty() {
+            let any_finished =
+                incoming.iter().any(|t| t.state.is_final()) || outgoing.iter().any(|t| t.state.is_final());
+            let mut rows: Vec<AnyElement> = Vec::new();
+            rows.extend(incoming.iter().enumerate().map(|(i, t)| self.render_incoming_row(i, t, p, cx)));
+            rows.extend(outgoing.iter().enumerate().map(|(i, t)| self.render_outgoing_row(i, t, p, cx)));
+            let clear = Button::new("machines-tasks-clear")
+                .xsmall()
+                .ghost()
+                .label("Clear finished")
+                .disabled(!any_finished)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.backend.app.peer_tasks.clear_finished();
+                    cx.notify();
+                }));
+            page = page.child(kit::section_with_trailing("Tasks", clear, rows, p));
+        }
+        page
+    }
+
+    fn task_row(
+        &self,
+        icon: IconName,
+        title: String,
+        detail: String,
+        state: TaskState,
+        actions: gpui_kit::Div,
+        p: Palette,
+    ) -> AnyElement {
+        let color = match state {
+            TaskState::Done => p.good,
+            TaskState::Failed => p.bad,
+            TaskState::AwaitingApproval => p.accent,
+            _ => p.muted,
+        };
+        h_flex()
+            .w_full()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(icon).size(px(13.0)).text_color(p.muted))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_sm().text_color(p.text).truncate().child(title))
+                                    .child(div().flex_shrink_0().text_xs().text_color(color).child(state.label())),
+                            )
+                            .child(div().text_xs().text_color(p.muted).truncate().child(detail)),
+                    ),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    fn render_incoming_row(&self, i: usize, t: &IncomingTask, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut detail = format!("From {} · {}", t.from_name, t.project_name);
+        if let Some(m) = &t.model {
+            detail.push_str(&format!(" · {m}"));
+        }
+        if let Some(line) = t.error.as_deref().or(t.summary.as_deref()).or(t.progress.as_deref()).and_then(first_line) {
+            detail.push_str(&format!(" · {line}"));
+        } else if t.state == TaskState::AwaitingApproval {
+            detail.push_str(&format!(" · {}", first_line(&t.prompt).unwrap_or_default()));
+        }
+        let (from, id) = (t.from_peer.clone(), t.id.clone());
+        let mut actions = h_flex().flex_shrink_0().gap_1p5().items_center();
+        match t.state {
+            TaskState::AwaitingApproval => {
+                let (f2, id2) = (from.clone(), id.clone());
+                actions = actions
+                    .child(Button::new(("machines-in-approve", i)).xsmall().primary().label("Approve").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let app = this.backend.app.clone();
+                            let (f, id) = (from.clone(), id.clone());
+                            this.backend.tokio.spawn(async move { peer_tasks::approve(&app, &f, &id) });
+                            cx.notify();
+                        },
+                    )))
+                    .child(Button::new(("machines-in-decline", i)).xsmall().ghost().label("Decline").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            peer_tasks::decline(&this.backend.app, &f2, &id2);
+                            cx.notify();
+                        },
+                    )));
+            }
+            TaskState::Running => {
+                actions = actions.child(Button::new(("machines-in-stop", i)).xsmall().ghost().label("Stop").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        peer_tasks::stop_incoming(&this.backend.app, &from, &id);
+                        cx.notify();
+                    },
+                )));
+            }
+            _ => {}
+        }
+        self.task_row(IconName::ArrowDown, t.title.clone(), detail, t.state, actions, p)
+    }
+
+    fn render_outgoing_row(&self, i: usize, t: &OutgoingTask, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut detail = format!("To {}", t.peer_name);
+        if !t.remote_project.is_empty() {
+            detail.push_str(&format!(" · {}", t.remote_project));
+        }
+        if let Some(m) = &t.model {
+            detail.push_str(&format!(" · {m}"));
+        }
+        if t.misses >= 3 && !t.state.is_final() {
+            detail.push_str(" · can't reach it right now");
+        }
+        if let Some(line) = t.error.as_deref().or(t.summary.as_deref()).or(t.progress.as_deref()).and_then(first_line) {
+            detail.push_str(&format!(" · {line}"));
+        }
+        let id = t.id.clone();
+        let mut actions = h_flex().flex_shrink_0().gap_1p5().items_center();
+        if !t.state.is_final() {
+            actions = actions.child(Button::new(("machines-out-cancel", i)).xsmall().ghost().label("Cancel").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let app = this.backend.app.clone();
+                    let id = id.clone();
+                    this.backend.tokio.spawn(async move {
+                        let _ = peer_tasks::cancel_outgoing(&app, &id).await;
+                    });
+                    cx.notify();
+                },
+            )));
+        } else if t.state == TaskState::Done && t.has_patch {
+            actions = actions.child(
+                Button::new(("machines-out-apply", i))
+                    .xsmall()
+                    .when(!t.applied, |b| b.primary())
+                    .when(t.applied, |b| b.ghost())
+                    .label(if t.applied { "Applied" } else { "Apply changes" })
+                    .disabled(t.applied)
+                    .on_click(cx.listener(move |this, _, _, cx| this.apply_task(id.clone(), cx))),
+            );
+        } else if t.state == TaskState::Done {
+            actions = actions.child(div().text_xs().text_color(p.muted).child("No file changes"));
+        }
+        self.task_row(IconName::ArrowUp, t.title.clone(), detail, t.state, actions, p)
+    }
+
+    fn apply_task(&mut self, id: String, cx: &mut Context<Self>) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let _ = tx.send(peer_tasks::apply(&app, &id).await.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(root) => this.set_notice(format!("Applied the changes in {}.", root.display()), false, cx),
+                        Err(e) => this.set_notice(e, true, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_pairing_code_row(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -415,6 +591,8 @@ impl SettingsWindow {
         let (g1, id1) = (grants.clone(), id.clone());
         let (g2, id2) = (grants.clone(), id.clone());
         let (g3, id3) = (grants.clone(), id.clone());
+        let id_pref = id.clone();
+        let takes_tasks = live.info.as_ref().is_some_and(|i| i.grants.tasks != TaskGrant::Off);
         let id_forget = id.clone();
         let id_confirm = id.clone();
         let id_check = id.clone();
@@ -566,6 +744,37 @@ impl SettingsWindow {
             )
             .child(div().text_xs().text_color(p.muted).child("May do here:"))
             .child(grants_row)
+            .when(takes_tasks, |col| {
+                col.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(div().text_xs().text_color(p.muted).child("Send tasks there when no machine is named"))
+                        .child(kit::segmented(
+                            "machines-preference",
+                            PeerPreference::ALL.map(|v| (v, v.label().into(), None)),
+                            peer.preference,
+                            {
+                                let view = cx.entity().downgrade();
+                                move |v, _, cx| {
+                                    let id = id_pref.clone();
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.backend.app.peers.set_preference(&id, v);
+                                        cx.notify();
+                                    });
+                                }
+                            },
+                            p,
+                        )),
+                )
+            })
             .into_any_element()
     }
+}
+
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(140).collect())
 }

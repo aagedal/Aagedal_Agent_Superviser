@@ -5293,6 +5293,33 @@ impl ChatWindow {
         );
     }
 
+    /// Sends the open thread (recent conversation, commits and uncommitted changes) to a
+    /// paired machine to carry on there.
+    pub(super) fn continue_on_machine(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone()) else {
+            return;
+        };
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::peer_tasks::continue_on(&app, &pid, &sid, Some(peer_id)).await;
+            let _ = tx.send(res.map(|t| t.peer_name).map_err(|e| format!("{e:#}")));
+        });
+        self.show_toast("Sending this thread…".into(), None, cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    let msg = match res {
+                        Ok(name) => format!("Sent to {name}. You'll be notified here when it's done; its changes can be applied from Settings → Machines."),
+                        Err(e) => format!("Couldn't send: {e}"),
+                    };
+                    this.show_toast(msg, None, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn handoff_current_chat(
         &mut self,
         next_goal: &str,
