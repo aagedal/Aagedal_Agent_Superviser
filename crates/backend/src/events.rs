@@ -184,6 +184,8 @@ pub enum AppEvent {
     AppUpdate,
     /// A subscription thread was paused by a usage limit, its pause changed, or it resumed.
     LimitPause(crate::usage_limit::LimitPauseEvent),
+    /// Paired or discovered machines, their models or pairing state changed.
+    Peers,
 }
 
 /// Bitmask of [`AppEvent`] categories for filtered [`EventBus`] subscriptions.
@@ -217,6 +219,7 @@ impl EventMask {
     pub const APP_UPDATE: Self = Self(1 << 20);
     pub const PROJECT_APPS: Self = Self(1 << 21);
     pub const LIMIT_PAUSE: Self = Self(1 << 22);
+    pub const PEERS: Self = Self(1 << 23);
     pub const ALL: Self = Self(u32::MAX);
 
     #[inline]
@@ -272,6 +275,7 @@ impl AppEvent {
             Self::ProjectApp(_) => EventMask::PROJECT_APPS,
             Self::AppUpdate => EventMask::APP_UPDATE,
             Self::LimitPause(_) => EventMask::LIMIT_PAUSE,
+            Self::Peers => EventMask::PEERS,
         }
     }
 }

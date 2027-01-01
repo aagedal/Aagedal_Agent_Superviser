@@ -475,6 +475,9 @@ pub struct Settings {
     /// Group chat threads by project in the sidebar (`true`) or show a unified chronological list (`false`).
     #[serde(default = "default_true")]
     pub sidebar_group_by_project: bool,
+    /// Settings → Machines: discovery, pairing and the peer API (off by default).
+    #[serde(default)]
+    pub peers: crate::peers::PeerSettings,
     pub guard_port: u16,
     /// Block flagged calls (true) or only log them.
     pub block: bool,
@@ -691,6 +694,7 @@ impl Default for Settings {
             mode: AppMode::default(),
             mode_chosen: false,
             sidebar_group_by_project: true,
+            peers: crate::peers::PeerSettings::default(),
             guard_port: DEFAULT_GUARD_PORT,
             block: true,
             judge: false,
@@ -1462,6 +1466,8 @@ pub struct App {
     pub usage_history: Arc<crate::usage_history::UsageHistoryStore>,
     /// Models other apps downloaded, from the last scan.
     pub discovery: Mutex<Discovery>,
+    /// Other Agent Superviser machines: discovery, pairing, peer API and their models.
+    pub peers: Arc<crate::peers::Peers>,
     /// Cached result of [`App::installed`] so UI `render()` calls never walk `paths.models()` per frame.
     installed_cache: Mutex<Option<Vec<InstalledModel>>>,
     /// Cached result of [`App::judge_installed`] so UI `render()` calls never read the judge manifest per frame.
@@ -2069,6 +2075,7 @@ impl App {
                 paths.usage_history(),
             )),
             discovery: Mutex::new(Discovery::default()),
+            peers: Arc::new(crate::peers::Peers::new(&paths)),
             installed_cache: Mutex::new(None),
             judge_installed_cache: Mutex::new(None),
             installed_cache_gen: AtomicU64::new(0),
@@ -2923,6 +2930,9 @@ impl App {
 
     /// Whether `model` is loaded, or on its way.
     pub fn loading_or_loaded(&self, id: &str) -> bool {
+        if crate::peers::is_remote_model_id(id) {
+            return self.peers.remote_model(id).is_some();
+        }
         self.models()
             .iter()
             .any(|m| m.id == id && !matches!(m.state, LoadState::Failed { .. }))
@@ -3708,6 +3718,71 @@ impl App {
     }
 
     /// Starts the local guarded API server if it is currently stopped.
+    /// The name other machines see (Settings → Machines, else the host name).
+    pub fn peer_display_name(&self) -> String {
+        let name = self.settings.lock().unwrap_or_else(|e| e.into_inner()).peers.name.trim().to_string();
+        if name.is_empty() { superviser_core::hardware::local_host_name() } else { name.chars().take(63).collect() }
+    }
+
+    /// Model calls in flight on this machine (all models).
+    pub fn active_call_count(&self) -> usize {
+        self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).values().sum()
+    }
+
+    /// Projects a paired machine with the tasks grant may send tasks to.
+    pub fn peer_projects(&self) -> Vec<crate::peers::PeerProject> {
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        settings
+            .projects
+            .iter()
+            .map(|p| crate::peers::PeerProject { id: p.id.clone(), name: p.name.clone(), remote: None })
+            .collect()
+    }
+
+    /// A model by id: installed here, or on a paired machine (`peer:…`).
+    pub fn find_model(&self, id: &str) -> Option<InstalledModel> {
+        if crate::peers::is_remote_model_id(id) {
+            return self.peers.remote_model(id).map(|m| m.installed);
+        }
+        self.find_installed(id)
+    }
+
+    /// Re-points the guard at paired machines' models and tells windows something changed.
+    pub async fn peers_changed(&self) {
+        self.sync_upstreams().await;
+        self.bus.emit(AppEvent::Peers);
+    }
+
+    /// Starts Machines if it's turned on (at launch).
+    pub async fn start_peers_if_enabled(self: &Arc<Self>) {
+        let enabled = self.settings.lock().unwrap_or_else(|e| e.into_inner()).peers.enabled;
+        if enabled && let Err(e) = self.peers.start(self).await {
+            tracing::warn!("machines: could not start: {e:#}");
+        }
+        self.peers_changed().await;
+    }
+
+    /// Saves Settings → Machines and starts, restarts or stops it to match.
+    pub async fn set_peer_settings(self: &Arc<Self>, new: crate::peers::PeerSettings) -> anyhow::Result<()> {
+        let old = {
+            let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut settings.peers, new.clone())
+        };
+        self.save_settings()?;
+        let restart = old.port != new.port || old.name != new.name;
+        let result = if !new.enabled {
+            self.peers.stop();
+            Ok(())
+        } else {
+            if restart {
+                self.peers.stop();
+            }
+            self.peers.start(self).await
+        };
+        self.peers_changed().await;
+        result
+    }
+
     pub async fn start_server(self: &Arc<Self>) -> anyhow::Result<()> {
         let _lifecycle = self.server_lifecycle.lock().await;
         if self.guard_running() {
@@ -5633,6 +5708,9 @@ impl App {
 
     /// A loaded model and its context.
     pub fn loaded(&self, id: &str) -> Option<(InstalledModel, u64)> {
+        if crate::peers::is_remote_model_id(id) {
+            return self.peers.remote_model(id).map(|m| (m.installed, m.context));
+        }
         let context = self.models.lock().unwrap().iter().find_map(|m| match m.state {
             LoadState::Running { context } if m.id == id => Some(context),
             _ => None,
@@ -6206,6 +6284,12 @@ impl App {
     /// for MLX) beside the loaded models, if it fits, and points the guard (and OpenCode) at it.
     /// Emits `AppEvent::Status` on every state change.
     pub async fn load_model(&self, id: &str) -> anyhow::Result<()> {
+        if crate::peers::is_remote_model_id(id) {
+            if self.peers.remote_model(id).is_some() {
+                return Ok(());
+            }
+            bail!("That model's machine isn't reachable right now, or no longer shares it (Settings → Machines).");
+        }
         // Wait for any in-flight unload of the same model to finish `save_conversation` and stop
         // its server so we never double-allocate GPU RAM or race on its slot/PID files.
         loop {
@@ -8896,8 +8980,14 @@ impl App {
             .filter_map(|m| Some((m.alias.clone(), targets.get(&m.id)?.clone())))
             .collect();
         let default = models.iter().find_map(|m| targets.get(&m.id).cloned());
+        let mut by_alias = by_alias;
+        // Models on paired machines, as `alias@machine`, through the loopback peer tunnel.
+        for (alias, target) in self.peers.upstream_targets() {
+            by_alias.entry(alias).or_insert(target);
+        }
         if let Some(guard) = self.guard.lock().unwrap().as_ref() {
             guard.set_upstream_targets(by_alias, default);
+            guard.set_relay_keys(self.peers.guard_relay_keys());
         }
         self.sync_available_models();
         self.sync_reasoning();
@@ -8910,6 +9000,11 @@ impl App {
         for (m, _) in self.connect_models() {
             if !aliases.contains(&m.alias) {
                 aliases.push(m.alias);
+            }
+        }
+        for m in self.peers.remote_models() {
+            if !aliases.contains(&m.local_alias) {
+                aliases.push(m.local_alias);
             }
         }
         if let Some(guard) = self.guard.lock().unwrap().as_ref() {
@@ -10227,6 +10322,8 @@ impl App {
     /// Async shutdown: saves conversations, stops speech capture/playback, model servers, judge, engines, chats, and guard.
     pub async fn shutdown_async(&self) {
         self.usage_history.flush();
+        // Withdraw the mDNS advertisement and close the peer API before anything else stops.
+        self.peers.stop();
         self.pr_watcher.stop();
         self.automations.stop();
         self.speech.cancel_dictation();
