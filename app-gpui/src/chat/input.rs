@@ -1875,6 +1875,22 @@ impl ChatWindow {
                 self.close_command_palette(window, cx);
                 return true;
             }
+            // ⌘C / Ctrl+C copies the highlighted thread, unless search text is selected (then the
+            // field copies it as usual).
+            if (mods.platform || mods.control)
+                && !mods.shift
+                && !mods.alt
+                && key == "c"
+                && !self.command_palette_search_has_selection(cx)
+                && let Some(session_id) = command_palette::highlighted_thread(
+                    &entries,
+                    self.command_palette_selected,
+                )
+            {
+                self.close_command_palette(window, cx);
+                self.copy_thread_link(&session_id, cx);
+                return true;
+            }
             if !mods.platform && !mods.control && !mods.alt {
                 match key {
                     "down" if total > 0 => {

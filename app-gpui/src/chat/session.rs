@@ -2385,6 +2385,16 @@ impl ChatWindow {
             }
         }
 
+        // 2a. A copied thread link (Copy thread link, or ⌘C in the command palette) becomes a
+        // thread reference chip.
+        if !attached_any
+            && let Some(pasted) = item.text()
+            && self.attach_pasted_thread_link(&pasted, cx)
+        {
+            self.focus_composer(window, cx);
+            return true;
+        }
+
         // 2b. Paste-time secret detection (API keys, tokens, 1Password `op://` refs) so plaintext
         // credentials are converted into masked composer chips instead of entering chat history.
         if !attached_any

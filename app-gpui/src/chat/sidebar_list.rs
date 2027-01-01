@@ -90,6 +90,20 @@ fn build_session_action_menu(mut menu: PopupMenu, params: SessionMenuParams) -> 
 
     {
         let ce = params.chat_ent.clone();
+        let sid = params.session_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Copy thread link")
+                .icon(IconName::Link)
+                .on_click(move |_, _, cx| {
+                    ce.update(cx, |this, cx| {
+                        this.copy_thread_link(&sid, cx);
+                    });
+                }),
+        );
+    }
+
+    {
+        let ce = params.chat_ent.clone();
         let pid = params.project_id.clone();
         let sid = params.session_id.clone();
         menu = menu.item(

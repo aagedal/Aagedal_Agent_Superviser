@@ -2,6 +2,8 @@
 //!
 //! - `superviser://new?prompt=…&project=…&model=…` opens a new draft.
 //! - `superviser://thread/<id>?prompt=…` prefills an existing thread's composer.
+//! - `superviser://thread/<id>` (no `prompt`) is a thread link: it only opens the thread, and
+//!   pasting it into a composer attaches the thread as a reference (Copy thread link).
 //!
 //! This module is pure (no GPUI): parsing, validation, sanitizing, building links, and matching a
 //! link's `project` / `model` against what the app knows. [`open`] wires it into the app.
@@ -46,7 +48,8 @@ pub enum PromptLinkTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptLink {
     pub target: PromptLinkTarget,
-    /// The sanitized draft text (never empty).
+    /// The sanitized draft text. Empty only for a thread link without a `prompt`, which just
+    /// opens the thread.
     pub prompt: String,
     /// How many hidden characters were removed from the prompt and other values.
     pub hidden_removed: usize,
@@ -179,7 +182,18 @@ pub fn parse(url: &str) -> Result<PromptLink, PromptLinkError> {
             .map(|(_, v)| v.as_str())
     };
 
-    let raw_prompt = get("prompt").ok_or(PromptLinkError::MissingPrompt)?;
+    let raw_prompt = match (get("prompt"), &target) {
+        (Some(p), _) => p,
+        // A bare thread link only opens the thread.
+        (None, PromptLinkTarget::Thread { .. }) => {
+            return Ok(PromptLink {
+                target,
+                prompt: String::new(),
+                hidden_removed,
+            });
+        }
+        (None, PromptLinkTarget::New { .. }) => return Err(PromptLinkError::MissingPrompt),
+    };
     if raw_prompt.chars().count() > MAX_PROMPT_CHARS {
         return Err(PromptLinkError::PromptTooLong);
     }
@@ -483,6 +497,27 @@ pub fn build_thread_link(thread_id: &str, prompt: &str) -> Result<String, BuildE
     ))
 }
 
+/// `superviser://thread/<id>`: opens the thread, or references it when pasted into a composer.
+pub fn build_thread_open_link(thread_id: &str) -> String {
+    format!("{SCHEME}://thread/{}", percent_encode(thread_id))
+}
+
+/// The thread id when `text` is exactly a thread link without a prompt.
+pub fn thread_open_link_id(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !is_prompt_link(text) || text.contains(char::is_whitespace) {
+        return None;
+    }
+    match parse(text) {
+        Ok(PromptLink {
+            target: PromptLinkTarget::Thread { id },
+            prompt,
+            ..
+        }) if prompt.is_empty() => Some(id),
+        _ => None,
+    }
+}
+
 /// A project as the link resolver sees it.
 #[derive(Debug, Clone)]
 pub struct ProjectCandidate<'a> {
@@ -751,7 +786,27 @@ mod tests {
         assert_eq!(parse("superviser://new?model=m"), Err(PromptLinkError::MissingPrompt));
         assert_eq!(parse("superviser://new?prompt="), Err(PromptLinkError::MissingPrompt));
         assert_eq!(parse("superviser://new?prompt=%20%0A"), Err(PromptLinkError::MissingPrompt));
-        assert_eq!(parse("superviser://thread/abc"), Err(PromptLinkError::MissingPrompt));
+        // A thread link may carry an empty prompt parameter only by mistake: still refused.
+        assert_eq!(parse("superviser://thread/abc?prompt="), Err(PromptLinkError::MissingPrompt));
+    }
+
+    #[test]
+    fn bare_thread_link_only_opens_the_thread() {
+        let link = parse("superviser://thread/abc").unwrap();
+        assert_eq!(link.target, PromptLinkTarget::Thread { id: "abc".into() });
+        assert!(link.prompt.is_empty());
+        assert_eq!(build_thread_open_link("ses_1:a.b"), "superviser://thread/ses_1%3Aa.b");
+        assert_eq!(
+            thread_open_link_id(&build_thread_open_link("ses_1:a.b")).as_deref(),
+            Some("ses_1:a.b")
+        );
+        assert_eq!(thread_open_link_id("  superviser://thread/abc\n").as_deref(), Some("abc"));
+        // A link with a prompt, a new-draft link, other text or a bad id isn't a thread link.
+        assert_eq!(thread_open_link_id("superviser://thread/abc?prompt=hi"), None);
+        assert_eq!(thread_open_link_id("superviser://new?prompt=hi"), None);
+        assert_eq!(thread_open_link_id("see superviser://thread/abc"), None);
+        assert_eq!(thread_open_link_id("superviser://thread/a%20b"), None);
+        assert_eq!(thread_open_link_id("https://example.com"), None);
     }
 
     #[test]
