@@ -46,7 +46,16 @@ pub fn mask(text: &str) -> Cow<'_, str> {
     }
     spans.extend(EMAIL.find_iter(text).map(|m| (m.start(), m.end())));
     spans.extend(IPV4.find_iter(text).filter(|m| is_address_v4(text, m.start(), m.as_str())).map(|m| (m.start(), m.end())));
-    spans.extend(IPV6.find_iter(text).filter(|m| is_address_v6(text, m.start(), m.end())).map(|m| (m.start(), m.end())));
+    spans.extend(
+        IPV6.find_iter(text)
+            .map(|m| {
+                // The pattern may start on a separator colon (`host:2001:db8::1`); leave it out.
+                let s = m.as_str();
+                let start = if s.starts_with(':') && !s.starts_with("::") { m.start() + 1 } else { m.start() };
+                (start, m.end())
+            })
+            .filter(|&(start, end)| is_address_v6(text, start, end)),
+    );
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
@@ -90,8 +99,14 @@ fn is_address_v6(text: &str, start: usize, end: usize) -> bool {
     // Rust paths (`a::b`) and C++ scopes are words around `::`; require hex groups on both
     // sides of a compressed form, or a full eight-group address.
     let groups = s.split(':').filter(|g| !g.is_empty()).count();
-    let around_ok = !text[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
-        && !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
+    // A single neighbouring `:` is common in logs (`fe80::1: no route`, `host:2001:db8::1`);
+    // only a neighbouring `::` marks a path segment.
+    let before = &text[..start];
+    let after = &text[end..];
+    let around_ok = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        && !before.ends_with("::")
+        && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        && !after.starts_with("::");
     if !around_ok || s == "::" || s == "::1" {
         return false;
     }
@@ -112,6 +127,8 @@ mod tests {
         assert_eq!(mask("ssh 192.168.1.20 and 10.0.0.0/8"), "ssh ••• and •••");
         assert_eq!(mask("host 2001:db8:85a3::8a2e:370:7334 up"), "host ••• up");
         assert_eq!(mask("fe80:0:0:0:202:b3ff:fe1e:8329"), "•••");
+        assert_eq!(mask("fe80::1: No route to host"), "•••: No route to host");
+        assert_eq!(mask("host:2001:db8::1"), "host:•••");
         assert_eq!(mask("key sk-proj-abc123def456ghi789jkl"), "key •••");
         assert_eq!(mask("token ghp_abcdefghijklmnopqrstuvwxyz0123"), "token •••");
         assert_eq!(mask("AKIAABCDEFGHIJKLMNOP"), "•••");
