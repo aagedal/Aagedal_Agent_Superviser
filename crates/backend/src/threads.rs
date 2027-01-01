@@ -175,6 +175,8 @@ pub enum ThreadEvent {
     Created {
         project_id: String,
         session_id: String,
+        /// The thread that created it (in this project or another one).
+        parent_project_id: Option<String>,
         parent_session_id: Option<String>,
         title: String,
         harness: String,
@@ -189,6 +191,19 @@ pub enum ThreadEvent {
         target_harness: String,
         preview: String,
         woke_agent: bool,
+    },
+    /// A child thread's turn finished or failed; its parent got a short note.
+    ChildSettled {
+        parent_project_id: String,
+        parent_session_id: String,
+        child_project_id: String,
+        child_session_id: String,
+        title: String,
+        outcome: crate::thread_family::ChildOutcome,
+        detail: Option<String>,
+        /// `true` when the note went into the parent's transcript (built-in parents); ACP
+        /// parents only see it in the app.
+        noted_in_transcript: bool,
     },
 }
 
@@ -263,6 +278,9 @@ pub struct ThreadCoordinator {
     acp_mirror: Mutex<HashMap<ThreadKey, MirroredThread>>,
     /// Recent inter-thread message timestamps per target `(project_id, session_id)` for loop prevention.
     hop_history: Mutex<HashMap<ThreadKey, Vec<Instant>>>,
+    /// Child threads whose turn was stopped because their parent was stopped, so their turn end
+    /// doesn't send a "finished" note back.
+    stopped_by_parent: Mutex<HashSet<ThreadKey>>,
 }
 
 impl ThreadCoordinator {
@@ -443,6 +461,35 @@ impl ThreadCoordinator {
         }
         list.push(now);
         Ok(())
+    }
+
+    /// Remembers that a child's turn is being stopped along with its parent.
+    pub fn mark_stopped_by_parent(&self, project_id: &str, session_id: &str) {
+        self.stopped_by_parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((project_id.to_string(), session_id.to_string()));
+    }
+
+    /// Whether a child's turn was stopped along with its parent (forgets it either way).
+    pub fn take_stopped_by_parent(&self, project_id: &str, session_id: &str) -> bool {
+        self.stopped_by_parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(project_id.to_string(), session_id.to_string()))
+    }
+
+    /// The latest mirrored assistant reply of an ACP thread.
+    pub fn last_assistant_text(&self, project_id: &str, session_id: &str) -> Option<String> {
+        self.acp_mirror
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(project_id.to_string(), session_id.to_string()))?
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.role == "assistant" && !t.text.trim().is_empty())
+            .map(|t| t.text.clone())
     }
 
     /// Finds which ACP harness (if any) owns a mirrored thread.
@@ -1429,10 +1476,28 @@ async fn exec_thread_create(
             .grant_read(target_project, &new_sid, target_project, btid);
     }
 
+    // Keep the new thread attached to the thread that started it, in this project or another.
+    if !ctx.session_id.is_empty()
+        && let Err(e) = app.set_chat_parent(
+            target_project,
+            &new_sid,
+            Some(crate::thread_family::ChatParentLink {
+                project_id: ctx.project_id.clone(),
+                session_id: ctx.session_id.clone(),
+                harness: ctx.harness.clone(),
+                created_at: now_unix_secs(),
+            }),
+        )
+    {
+        tracing::warn!("couldn't save the parent of thread {target_project}/{new_sid}: {e:#}");
+    }
+
+    let has_parent = !ctx.session_id.is_empty();
     app.bus.emit(AppEvent::Thread(ThreadEvent::Created {
         project_id: target_project.to_string(),
         session_id: new_sid.clone(),
-        parent_session_id: (target_project == ctx.project_id).then(|| ctx.session_id.clone()),
+        parent_project_id: has_parent.then(|| ctx.project_id.clone()),
+        parent_session_id: has_parent.then(|| ctx.session_id.clone()),
         title: title.clone(),
         harness: harness_key.clone(),
         role,

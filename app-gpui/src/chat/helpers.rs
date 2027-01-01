@@ -838,30 +838,57 @@ pub(super) fn builtin_pending_approval(
 /// Orders sessions into a Pi/Entropy-style branch tree where forked child chats appear directly
 /// underneath their parent chat (when the parent is present in the same list), returning
 /// `(session, depth)` pairs with depth capped at 2.
-pub(super) fn order_sessions_tree(sessions: Vec<SessionMeta>) -> Vec<(SessionMeta, usize)> {
+/// Orders sessions so forks (`parent_id`) and agent-started threads (`spawned_by`, keyed by the
+/// child's `project/chat`) sit under their parent. With `same_project_only`, a thread started
+/// from another project stays a root (the sidebar groups by project then).
+pub(super) fn order_sessions_tree(
+    sessions: Vec<SessionMeta>,
+    spawned_by: &HashMap<String, superviser_backend::thread_family::ChatParentLink>,
+    same_project_only: bool,
+) -> Vec<(SessionMeta, usize)> {
     let n = sessions.len();
     if n == 0 {
         return Vec::new();
     }
     let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    let mut key_to_idx: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
     for (idx, s) in sessions.iter().enumerate() {
         id_to_idx.entry(s.id.as_str()).or_insert(idx);
+        key_to_idx
+            .entry((s.project_id.as_str(), s.id.as_str()))
+            .or_insert(idx);
     }
 
     let mut children_by_parent: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut roots: Vec<usize> = Vec::with_capacity(n);
 
     for (idx, s) in sessions.iter().enumerate() {
-        if let Some(parent_id) = s.parent_id.as_deref()
-            && parent_id != s.id.as_str()
-            && let Some(&parent_idx) = id_to_idx.get(parent_id)
-        {
+        let fork_parent = s
+            .parent_id
+            .as_deref()
+            .filter(|parent_id| *parent_id != s.id.as_str())
+            .and_then(|parent_id| id_to_idx.get(parent_id).copied());
+        let spawn_parent = || {
+            if spawned_by.is_empty() {
+                return None;
+            }
+            let link = spawned_by.get(&format!("{}/{}", s.project_id, s.id))?;
+            if same_project_only && link.project_id != s.project_id {
+                return None;
+            }
+            key_to_idx
+                .get(&(link.project_id.as_str(), link.session_id.as_str()))
+                .copied()
+                .filter(|&p| p != idx)
+        };
+        if let Some(parent_idx) = fork_parent.or_else(spawn_parent) {
             children_by_parent[parent_idx].push(idx);
         } else {
             roots.push(idx);
         }
     }
     drop(id_to_idx);
+    drop(key_to_idx);
 
     fn visit(
         idx: usize,
@@ -2296,13 +2323,17 @@ mod work_group_tests {
             message_count: 6,
             worktree_branch: None,
         };
-        let ordered = order_sessions_tree(vec![
-            mk("root-a", None),
-            mk("root-b", None),
-            mk("child-a1", Some("root-a")),
-            mk("grandchild-a1", Some("child-a1")),
-            mk("orphan", Some("missing-parent")),
-        ]);
+        let ordered = order_sessions_tree(
+            vec![
+                mk("root-a", None),
+                mk("root-b", None),
+                mk("child-a1", Some("root-a")),
+                mk("grandchild-a1", Some("child-a1")),
+                mk("orphan", Some("missing-parent")),
+            ],
+            &HashMap::new(),
+            false,
+        );
         let summary: Vec<(&str, usize)> = ordered
             .iter()
             .map(|(s, d)| (s.id.as_str(), *d))
@@ -2315,6 +2346,68 @@ mod work_group_tests {
                 ("grandchild-a1", 2),
                 ("root-b", 0),
                 ("orphan", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn nests_agent_started_threads_under_their_parent_across_projects() {
+        use superviser_backend::thread_family::ChatParentLink;
+        let mk = |project: &str, id: &str| SessionMeta {
+            id: id.into(),
+            engine: ChatEngine::Builtin,
+            project_id: project.into(),
+            project_name: project.into(),
+            isolation: Isolation::MacosSandbox,
+            title: id.into(),
+            updated_at: Some(100),
+            model_name: None,
+            parent_id: None,
+            forked_at: None,
+            message_count: 1,
+            worktree_branch: None,
+        };
+        let link = |project: &str, session: &str| ChatParentLink {
+            project_id: project.into(),
+            session_id: session.into(),
+            harness: "claude".into(),
+            created_at: 1,
+        };
+        let mut spawned = HashMap::new();
+        spawned.insert("p2/child".to_string(), link("p1", "parent"));
+        spawned.insert("p1/same".to_string(), link("p1", "parent"));
+        spawned.insert("p2/lost".to_string(), link("p1", "deleted"));
+        let sessions = || {
+            vec![
+                mk("p2", "child"),
+                mk("p1", "other"),
+                mk("p1", "parent"),
+                mk("p1", "same"),
+                mk("p2", "lost"),
+            ]
+        };
+        let summary = |ordered: Vec<(SessionMeta, usize)>| -> Vec<(String, usize)> {
+            ordered.into_iter().map(|(s, d)| (s.id, d)).collect()
+        };
+        assert_eq!(
+            summary(order_sessions_tree(sessions(), &spawned, false)),
+            vec![
+                ("other".to_string(), 0),
+                ("parent".to_string(), 0),
+                ("child".to_string(), 1),
+                ("same".to_string(), 1),
+                ("lost".to_string(), 0),
+            ]
+        );
+        // Grouped by project: the cross-project child stays a root in its own project.
+        assert_eq!(
+            summary(order_sessions_tree(sessions(), &spawned, true)),
+            vec![
+                ("child".to_string(), 0),
+                ("other".to_string(), 0),
+                ("parent".to_string(), 0),
+                ("same".to_string(), 1),
+                ("lost".to_string(), 0),
             ]
         );
     }

@@ -1834,6 +1834,13 @@ impl ChatWindow {
         *entry = entry.wrapping_add(1);
         let mut clear_pinned = false;
         let mut clear_snoozed = false;
+        // Archiving a parent archives the threads it started (in any project) too.
+        let children = if archive {
+            self.backend.app.chat_descendants(&project_id, &chat_id)
+        } else {
+            Vec::new()
+        };
+        let mut child_inbox_clears: Vec<(String, String, bool, bool)> = Vec::new();
         if archive {
             let title = self
                 .sessions
@@ -1846,12 +1853,41 @@ impl ChatWindow {
             clear_pinned = self.pinned.remove(&key);
             clear_snoozed = self.snoozed.remove(&key).is_some();
             self.done_sessions.remove(&chat_id);
-            self.show_toast(
-                format!("Archived “{}”", thought_preview(&title)),
-                Some((project_id.clone(), chat_id.clone())),
+            let mut active_archived = self.active_session.as_deref() == Some(chat_id.as_str());
+            for (cp, cs) in &children {
+                let child_key = (cp.clone(), cs.clone());
+                self.archived.insert(child_key.clone());
+                let unpin = self.pinned.remove(&child_key);
+                let unsnooze = self.snoozed.remove(&child_key).is_some();
+                child_inbox_clears.push((cp.clone(), cs.clone(), unpin, unsnooze));
+                self.done_sessions.remove(cs);
+                if cp != &project_id {
+                    let refresh = self.builtin_refresh_gen.entry(cp.clone()).or_insert(0);
+                    *refresh = refresh.wrapping_add(1);
+                }
+                active_archived |= self.active_session.as_deref() == Some(cs.as_str())
+                    && self.selected_project.as_deref() == Some(cp.as_str());
+            }
+            let with_children = if children.is_empty() {
+                String::new()
+            } else {
+                format!(" and {}", thread_family_ui::child_count_label(children.len()))
+            };
+            let undo = if children.is_empty() {
+                ToastUndo::Archive(project_id.clone(), chat_id.clone())
+            } else {
+                ToastUndo::ArchiveTree(
+                    std::iter::once((project_id.clone(), chat_id.clone()))
+                        .chain(children.iter().cloned())
+                        .collect(),
+                )
+            };
+            self.show_toast_with_undo(
+                format!("Archived “{}”{with_children}", thought_preview(&title)),
+                Some(undo),
                 cx,
             );
-            if self.active_session.as_deref() == Some(chat_id.as_str()) {
+            if active_archived {
                 self.show_chat(None, window, cx);
             }
         } else {
@@ -1868,6 +1904,15 @@ impl ChatWindow {
                 }
                 if clear_snoozed {
                     app.set_chat_snoozed(&pid_bg, &cid_bg, None)?;
+                }
+                for (cp, cs, unpin, unsnooze) in &child_inbox_clears {
+                    app.set_chat_archived(cp, cs, true)?;
+                    if *unpin {
+                        app.set_chat_pinned(cp, cs, false)?;
+                    }
+                    if *unsnooze {
+                        app.set_chat_snoozed(cp, cs, None)?;
+                    }
                 }
                 Ok(())
             },
@@ -4388,6 +4433,8 @@ impl ChatWindow {
         let active = self.selected_project.clone().zip(self.active_session.clone());
         if let Some((pid, sid)) = active.as_ref() {
             self.cancel_remote(self.engine, pid, sid);
+            // Threads this one started (in any project) stop with it.
+            self.stop_child_threads(pid, sid);
         }
         if was_pre_turn
             && let Some(model_id) = pre_turn_loading

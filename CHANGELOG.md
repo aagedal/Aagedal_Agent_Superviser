@@ -2,6 +2,11 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [Unreleased]
+
+### Chat & Threads (T3 Code–inspired)
+- **Threads an agent starts stay attached to their parent, across projects**: A thread created with `thread_create`, in the same project or (with your approval, as before) another one, remembers the thread that started it. The sidebar nests it under its parent (in the flat list; grouped by project it stays in its own project), its row and the chat header show "↳ from <parent>" (click it in the header, or use **Open parent thread** in the row menu), and the parent shows "⑂ N threads" with a menu to open each one. **Stop** on the parent also stops its running child threads, and theirs. When a child waits for an approval or has a question, the parent shows a notice with **Open →**. When a child finishes or fails, a built-in parent gets a short handoff note in its transcript (a running turn receives it as a follow-up; an idle thread isn't woken), and the parent on screen shows it as a notice. Archiving a parent archives its child threads too (Undo restores them all); deleting a parent leaves its children as ordinary threads (#PR).
+
 ## [1.3.0] - 2026-12-30
 
 ### Memory, Notifications & Updates (T3 Code Nightly–inspired)

@@ -29,6 +29,7 @@ pub struct Backend {
     pr_poller: tokio::task::AbortHandle,
     automation_scheduler: tokio::task::AbortHandle,
     limit_resume_scheduler: tokio::task::AbortHandle,
+    thread_family_watcher: tokio::task::AbortHandle,
     shutdown_once: tokio::sync::OnceCell<()>,
 }
 
@@ -51,7 +52,13 @@ impl Backend {
 
         // Start the background watchdog (crash detection + idle auto-unload), PR watcher poller,
         // and scheduled automations loop.
-        let (supervisor, pr_poller, automation_scheduler, limit_resume_scheduler) = {
+        let (
+            supervisor,
+            pr_poller,
+            automation_scheduler,
+            limit_resume_scheduler,
+            thread_family_watcher,
+        ) = {
             let _enter = tokio.enter();
             (
                 app.start_supervisor().abort_handle(),
@@ -59,6 +66,8 @@ impl Backend {
                 superviser_backend::AutomationManager::start_scheduler(app.clone()).abort_handle(),
                 // Resumes subscription threads paused by a 5-hour or weekly limit once it resets.
                 superviser_backend::usage_limit::start_scheduler(app.clone()).abort_handle(),
+                // Tells a parent thread when a thread it started finishes or fails.
+                superviser_backend::thread_family::start_watcher(app.clone()).abort_handle(),
             )
         };
         // Opt-in "Delete old tool-call output": checks after startup, then runs about daily.
@@ -90,6 +99,7 @@ impl Backend {
             pr_poller,
             automation_scheduler,
             limit_resume_scheduler,
+            thread_family_watcher,
             shutdown_once: tokio::sync::OnceCell::new(),
         }))
     }
@@ -111,6 +121,7 @@ impl Backend {
                 self.pr_poller.abort();
                 self.automation_scheduler.abort();
                 self.limit_resume_scheduler.abort();
+                self.thread_family_watcher.abort();
                 self.app.speech.stop_audio();
                 self.app.speech.stop_voice_assistant();
                 self.app.omni.stop();

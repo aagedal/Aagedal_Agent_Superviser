@@ -321,6 +321,7 @@ impl ChatWindow {
             ThreadEvent::Created {
                 project_id,
                 session_id,
+                parent_project_id,
                 title,
                 harness,
                 role,
@@ -335,8 +336,15 @@ impl ChatWindow {
                     .as_deref()
                     .map(|b| format!(" on {b}"))
                     .unwrap_or_default();
+                let project_lbl = parent_project_id
+                    .filter(|parent_pid| parent_pid != &project_id)
+                    .and_then(|_| self.backend.app.project(&project_id))
+                    .map(|proj| format!(" in {}", proj.name))
+                    .unwrap_or_default();
                 self.git_notice = Some(GitNotice {
-                    text: format!("Started new thread{role_lbl}: \"{title}\"{wt_lbl}"),
+                    text: format!(
+                        "Started new thread{role_lbl}{project_lbl}: \"{title}\"{wt_lbl}"
+                    ),
                     url: None,
                     is_error: false,
                     thread_link: Some((project_id, session_id, harness_to_engine(&harness))),
@@ -370,6 +378,28 @@ impl ChatWindow {
                     thread_link_label: Some("Open Thread →".into()),
                 });
                 cx.notify();
+            }
+            ThreadEvent::ChildSettled {
+                parent_project_id,
+                parent_session_id,
+                child_project_id,
+                child_session_id,
+                title,
+                outcome,
+                detail,
+                ..
+            } => {
+                self.invalidate_session_snapshot(&parent_session_id);
+                self.handle_child_settled(
+                    parent_project_id,
+                    parent_session_id,
+                    child_project_id,
+                    child_session_id,
+                    title,
+                    outcome,
+                    detail,
+                    cx,
+                );
             }
         }
     }

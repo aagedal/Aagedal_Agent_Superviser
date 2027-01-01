@@ -1967,6 +1967,20 @@ impl Chats {
             .clone()
     }
 
+    /// Registers a running turn without a model, for tests; returns its stop signal.
+    #[cfg(test)]
+    pub(crate) fn begin_turn_for_test(
+        &self,
+        chat: &str,
+        project: &str,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let (stopped, _, _) = self
+            .session_for(chat)
+            .begin_turn(chat, project)
+            .expect("begin test turn");
+        stopped
+    }
+
     fn existing_session(&self, chat: &str) -> Option<Arc<SessionManager>> {
         self.sessions.lock().unwrap().get(chat).cloned()
     }

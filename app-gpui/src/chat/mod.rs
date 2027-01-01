@@ -108,6 +108,7 @@ mod skill_expand;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
+mod thread_family_ui;
 mod thread_group_style;
 mod turn_stats;
 mod types;
@@ -11040,6 +11041,7 @@ impl Render for ChatWindow {
                                                     })),
                                             )
                                         })
+                                        .children(self.render_thread_family_header(cx))
                                         .when(
                                             self.tool_visibility
                                                 != turn_folding::ToolCallVisibility::ShowAll,
@@ -11867,6 +11869,7 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
+                    .children(self.render_child_attention_banner(p, cx))
                     .children(self.render_limit_pause_banner(p, cx))
                     .children(self.render_prompt_link_banner(p, cx))
                     // Non-blocking warning when the user switches models mid-thread within the same harness
@@ -12634,6 +12637,11 @@ impl Render for ChatWindow {
                                             match undo.clone() {
                                                 ToastUndo::Archive(pid, sid) => {
                                                     this.archive_chat(pid, sid, false, window, cx);
+                                                }
+                                                ToastUndo::ArchiveTree(threads) => {
+                                                    for (pid, sid) in threads {
+                                                        this.archive_chat(pid, sid, false, window, cx);
+                                                    }
                                                 }
                                                 ToastUndo::Snooze(pid, sid) => {
                                                     this.snooze_chat(pid, sid, None, window, cx);

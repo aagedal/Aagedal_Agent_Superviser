@@ -34,9 +34,23 @@ struct SessionMenuParams {
     is_archived: bool,
     is_pinned: bool,
     is_snoozed: bool,
+    /// The thread that started this one: `(project, session, harness)`.
+    parent: Option<(String, String, String)>,
 }
 
 fn build_session_action_menu(mut menu: PopupMenu, params: SessionMenuParams) -> PopupMenu {
+    if let Some((ppid, psid, pharness)) = params.parent.clone() {
+        let ce = params.chat_ent.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Open parent thread")
+                .icon(IconName::CornerLeftUp)
+                .on_click(move |_, window, cx| {
+                    ce.update(cx, |this, cx| {
+                        this.open_linked_thread(ppid.clone(), psid.clone(), &pharness, window, cx);
+                    });
+                }),
+        );
+    }
     if !params.active {
         let ce = params.chat_ent.clone();
         let cref = params.click_ref.clone();
@@ -361,7 +375,29 @@ pub(super) fn render_shared_session_row(
     let monogram = project_monogram(&s.project_name);
     let (badge_bg, badge_fg) = project_badge_colors(&s.project_id, is_dark);
 
+    // Threads an agent started (possibly from another project) and threads this one started.
+    let spawned_parent = chat.thread_parent_of(&s.project_id, &s.id);
+    let spawned_children = chat.backend.app.chat_children(&s.project_id, &s.id).len();
+
     let mut footer_meta = s.model_name.clone().unwrap_or_default();
+    if let Some((_, parent_title)) = spawned_parent.as_ref() {
+        if !footer_meta.is_empty() {
+            footer_meta.push_str(" · ");
+        }
+        footer_meta.push_str(&format!(
+            "↳ from {}",
+            thread_family_ui::short_title(parent_title, 24)
+        ));
+    }
+    if spawned_children > 0 {
+        if !footer_meta.is_empty() {
+            footer_meta.push_str(" · ");
+        }
+        footer_meta.push_str(&format!(
+            "⑂ {}",
+            thread_family_ui::child_count_label(spawned_children)
+        ));
+    }
     if s.parent_id.is_some() {
         if !footer_meta.is_empty() {
             footer_meta.push_str(" · ");
@@ -429,6 +465,9 @@ pub(super) fn render_shared_session_row(
         is_archived,
         is_pinned,
         is_snoozed,
+        parent: spawned_parent
+            .as_ref()
+            .map(|(link, _)| (link.project_id.clone(), link.session_id.clone(), link.harness.clone())),
     };
 
     let render_row_actions = || {
@@ -569,6 +608,25 @@ pub(super) fn render_shared_session_row(
         }
         let body: SharedString = bits.join(" · ").into();
         let mut points: Vec<(SharedString, SharedString)> = Vec::new();
+        if let Some((link, parent_title)) = spawned_parent.as_ref() {
+            let mut from = crate::broadcast::shown(parent_title).to_string();
+            if link.project_id != s.project_id
+                && let Some(proj) = chat.backend.app.project(&link.project_id)
+            {
+                from.push_str(&format!(" ({})", proj.name));
+            }
+            points.push(("Started by".into(), from.into()));
+        }
+        if spawned_children > 0 {
+            points.push((
+                "Started".into(),
+                format!(
+                    "{} from this one",
+                    thread_family_ui::child_count_label(spawned_children)
+                )
+                .into(),
+            ));
+        }
         if let Some(br) = s.worktree_branch.as_deref() {
             points.push(("Worktree branch".into(), br.to_string().into()));
         }

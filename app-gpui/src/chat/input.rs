@@ -358,7 +358,15 @@ impl ChatWindow {
             }
         }
         if query.is_empty() {
-            (order_sessions_tree(active), order_sessions_tree(archived))
+            let spawned_by = self.backend.app.chat_parents_snapshot();
+            // Grouped by project, a thread started from another project sits in its own group.
+            let same_project_only = self.sidebar_group_by_project
+                && self.filter_project.is_none()
+                && self.sidebar_filter == SidebarFilter::All;
+            (
+                order_sessions_tree(active, &spawned_by, same_project_only),
+                order_sessions_tree(archived, &spawned_by, same_project_only),
+            )
         } else {
             (
                 active.into_iter().map(|s| (s, 0)).collect(),
