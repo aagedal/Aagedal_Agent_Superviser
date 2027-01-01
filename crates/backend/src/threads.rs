@@ -678,6 +678,16 @@ pub fn thread_tool_schemas() -> Vec<Value> {
     ]
 }
 
+/// The thread tools this app currently offers agents: [`thread_tool_schemas`] plus the
+/// read-only `usage_limits` tool when Settings lets agents see usage limits.
+pub fn thread_tool_schemas_for(app: &App) -> Vec<Value> {
+    let mut tools = thread_tool_schemas();
+    if app.agents_see_usage_limits() {
+        tools.push(crate::usage_tool::usage_limits_schema());
+    }
+    tools
+}
+
 /// Checks whether a tool call targets a project different from the calling thread's project.
 pub fn tool_call_targets_different_project(caller_project_id: &str, args: &Value) -> bool {
     args.get("project_id")
@@ -714,7 +724,7 @@ pub fn thread_tool_needs_approval(
     let cross_project = target_project != caller_project_id;
 
     match tool_name {
-        TOOL_THREAD_LIST => false,
+        TOOL_THREAD_LIST | crate::usage_tool::TOOL_USAGE_LIMITS => false,
         TOOL_THREAD_READ => {
             if !cross_project {
                 return false;
@@ -764,6 +774,7 @@ pub async fn execute_thread_tool(
         TOOL_THREAD_READ => exec_thread_read(app, ctx, args),
         TOOL_THREAD_MESSAGE => exec_thread_message(app, ctx, args).await,
         TOOL_THREAD_CREATE => exec_thread_create(app, ctx, args).await,
+        crate::usage_tool::TOOL_USAGE_LIMITS => crate::usage_tool::read_usage_limits(app, args).await,
         other => bail!("Unknown thread tool `{other}`."),
     }
 }
@@ -1583,24 +1594,38 @@ impl ThreadToolProvider {
     }
 
     pub fn prompt_guidance(&self) -> String {
-        "\n\n## Threads & Cross-Thread Handoffs\n\
+        let mut guidance: String = "\n\n## Threads & Cross-Thread Handoffs\n\
          You have host-side tools (`thread_list`, `thread_read`, `thread_message`, `thread_create`) to inspect \
          referenced threads, report completion back to another thread when asked, or start a new follow-up / code-review \
          thread (optionally specifying `role: \"code\" | \"review\" | \"plan\"`). \
          Only call `thread_message` or `thread_create` when the user asked for it or it is clearly part of the requested workflow."
-            .into()
+            .into();
+        if self.app.upgrade().is_some_and(|app| app.agents_see_usage_limits()) {
+            guidance.push_str(
+                " `usage_limits` shows how much of each subscription's 5-hour and weekly allowance is left and when it resets.",
+            );
+        }
+        guidance
+    }
+
+    fn usage_tool_enabled(&self) -> bool {
+        self.app.upgrade().is_some_and(|app| app.agents_see_usage_limits())
     }
 }
 
 impl ToolProvider for ThreadToolProvider {
     fn definitions(&self) -> Vec<Value> {
-        thread_tool_schemas()
+        let mut tools = thread_tool_schemas();
+        if self.usage_tool_enabled() {
+            tools.push(crate::usage_tool::usage_limits_schema());
+        }
+        tools
             .into_iter()
             .filter(|t| {
                 !self.ctx.read_only
                     || matches!(
                         t["name"].as_str(),
-                        Some(TOOL_THREAD_LIST | TOOL_THREAD_READ)
+                        Some(TOOL_THREAD_LIST | TOOL_THREAD_READ | crate::usage_tool::TOOL_USAGE_LIMITS)
                     )
             })
             .map(|t| {
@@ -1617,6 +1642,9 @@ impl ToolProvider for ThreadToolProvider {
     }
 
     fn handles(&self, name: &str) -> bool {
+        if name == crate::usage_tool::TOOL_USAGE_LIMITS {
+            return self.usage_tool_enabled();
+        }
         if self.ctx.read_only {
             matches!(name, TOOL_THREAD_LIST | TOOL_THREAD_READ)
         } else {
@@ -1626,14 +1654,16 @@ impl ToolProvider for ThreadToolProvider {
 
     fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
         match name {
-            TOOL_THREAD_LIST | TOOL_THREAD_READ => entropy::ReplayPolicy::Safe,
+            TOOL_THREAD_LIST | TOOL_THREAD_READ | crate::usage_tool::TOOL_USAGE_LIMITS => {
+                entropy::ReplayPolicy::Safe
+            }
             _ => entropy::ReplayPolicy::Unsafe,
         }
     }
 
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
         match name {
-            TOOL_THREAD_LIST | TOOL_THREAD_READ => false,
+            TOOL_THREAD_LIST | TOOL_THREAD_READ | crate::usage_tool::TOOL_USAGE_LIMITS => false,
             TOOL_THREAD_MESSAGE | TOOL_THREAD_CREATE => policy != ApprovalPolicy::Never,
             _ => true,
         }
@@ -1744,7 +1774,7 @@ pub async fn handle_threads_mcp_jsonrpc(
         }
         "ping" => mcp_ok(id, json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = thread_tool_schemas()
+            let tools: Vec<Value> = thread_tool_schemas_for(app)
                 .into_iter()
                 .map(|t| {
                     json!({

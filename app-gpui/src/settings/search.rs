@@ -72,6 +72,7 @@ pub(super) const SEARCH_ITEMS: &[SearchItem] = &[
     item("Turn notifications", "notifications notify desktop alert approval question failed finished done only when a thread needs you", T::General, R::None, S::ChatOnly),
     item("Pull request alerts", "notifications notify pr ci github merge", T::General, R::None, S::ChatOnly),
     item("When a usage limit is reached", "subscription usage limit 5-hour five hour weekly quota rate limit reset resume snooze claude codex antigravity", T::General, R::None, S::ChatOnly),
+    item("Agents see usage limits", "agents usage limits subscription 5-hour weekly quota tool mcp read share", T::General, R::None, S::ChatOnly),
     item("Delete old tool-call output", "storage disk space cleanup clean up free space shrink chats sessions transcripts tool output", T::General, R::None, S::ChatOnly),
     item("Parallel connections", "download speed faster model downloads connections segments slow", T::General, R::None, S::Always),
     item("Open superviser:// links", "prompt links url scheme protocol handler register xdg browser", T::General, R::None, S::LinkRegistrationOnly),

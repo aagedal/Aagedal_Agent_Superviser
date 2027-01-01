@@ -648,6 +648,10 @@ pub struct Settings {
     /// (default: resume automatically once the limit resets).
     #[serde(default)]
     pub limit_reset_action: crate::usage_limit::LimitResetAction,
+    /// Let agents read subscription usage windows (used %, reset time) through the read-only
+    /// `usage_limits` thread tool. Off by default.
+    #[serde(default)]
+    pub agents_see_usage_limits: bool,
     /// Whether finished replies show the per-turn token stats footer (default: on).
     #[serde(default = "default_true")]
     pub show_turn_stats: bool,
@@ -745,6 +749,7 @@ impl Default for Settings {
             turn_notifications: crate::notify::TurnNotifications::default(),
             limit_reset_action: crate::usage_limit::LimitResetAction::default(),
             show_turn_stats: true,
+            agents_see_usage_limits: false,
             download_connections: default_download_connections(),
             pr_system_notifications: false,
             pr_notify_when_unfocused: true,

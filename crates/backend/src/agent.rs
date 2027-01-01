@@ -1266,6 +1266,7 @@ pub fn superviser_tool_replay_policy(name: &str, raw_args: &str) -> entropy::Rep
         | crate::pr_watch::TOOL_PR_CI_LOGS
         | crate::threads::TOOL_THREAD_LIST
         | crate::threads::TOOL_THREAD_READ
+        | crate::usage_tool::TOOL_USAGE_LIMITS
         | crate::automations::TOOL_AUTOMATION_LIST
         | crate::project_apps::TOOL_PROJECT_APP_LIST
         | crate::project_apps::TOOL_PROJECT_APP_STATE_READ => entropy::ReplayPolicy::Safe,
