@@ -359,11 +359,9 @@ impl ChatWindow {
             .filter(|m| self.backend.app.fit(&m.model).is_some())
             .map(|m| m.id)
             .collect();
-        if self
-            .selected_model
-            .as_ref()
-            .is_none_or(|id| !valid_models.contains(id))
-        {
+        if self.selected_model.as_ref().is_none_or(|id| {
+            !valid_models.contains(id) && self.backend.app.peers.remote_model(id).is_none()
+        }) {
             self.selected_model = Self::default_model(&self.backend);
         }
     }
@@ -1625,6 +1623,8 @@ impl ChatWindow {
             progress: Option<f32>,
             failed_error: Option<String>,
             selected: bool,
+            /// On a paired machine (Settings → Machines); it can't be loaded or unloaded here.
+            remote: bool,
         }
 
         let popover_open = self.show_model_popover;
@@ -1833,8 +1833,31 @@ impl ChatWindow {
                         progress,
                         failed_error,
                         selected,
+                        remote: false,
                     })
                 })
+                .chain(self.backend.app.peers.remote_models().into_iter().map(|m| {
+                    let ctx_label = superviser_core::catalog::format_context(m.context);
+                    let meta = if m.loaded {
+                        format!("on {} · {} · {ctx_label}", m.peer_name, m.installed.model.quant.label)
+                    } else {
+                        format!("on {} · loads there on first use · {ctx_label}", m.peer_name)
+                    };
+                    ModelRow {
+                        selected: selected_id.as_deref() == Some(m.id.as_str()),
+                        id: m.id,
+                        name: m.installed.model.name.clone(),
+                        format: m.installed.model.format,
+                        meta,
+                        offload_warning: None,
+                        perf_summary: None,
+                        running: m.loaded,
+                        loading: false,
+                        progress: None,
+                        failed_error: None,
+                        remote: true,
+                    }
+                }))
                 .collect()
         } else if !is_subscription {
             selected_id
@@ -1848,9 +1871,10 @@ impl ChatWindow {
                         .or_else(|| {
                             self.backend
                                 .app
-                                .find_installed(mid)
+                                .find_model(mid)
                                 .map(|m| m.model.name)
                         })?;
+                    let remote = superviser_backend::peers::is_remote_model_id(mid);
                     Some(ModelRow {
                         id: mid.to_string(),
                         name,
@@ -1858,7 +1882,7 @@ impl ChatWindow {
                         meta: String::new(),
                         offload_warning: None,
                         perf_summary: None,
-                        running: matches!(state, Some(LoadState::Running { .. })),
+                        running: remote || matches!(state, Some(LoadState::Running { .. })),
                         loading: matches!(state, Some(LoadState::Loading { .. })),
                         progress: match state {
                             Some(LoadState::Loading { progress, .. }) => *progress,
@@ -1869,6 +1893,7 @@ impl ChatWindow {
                             _ => None,
                         },
                         selected: true,
+                        remote,
                     })
                 })
                 .into_iter()
@@ -2801,7 +2826,9 @@ impl ChatWindow {
                                         let view_load = view_models.clone();
                                         let pop_pick = pop_state.clone();
                                         let pop_load = pop_state.clone();
-                                        let sub_text = if row.running {
+                                        let sub_text = if row.remote {
+                                            row.meta.clone()
+                                        } else if row.running {
                                             format!("{} · loaded", row.meta)
                                         } else if row.loading {
                                             let pct = (row.progress.unwrap_or(0.04) * 100.0).round() as u32;
@@ -2912,7 +2939,7 @@ impl ChatWindow {
                                                         )
                                                     }),
                                             )
-                                            .when(!row.running && !row.loading, |d| {
+                                            .when(!row.running && !row.loading && !row.remote, |d| {
                                                 d.child(
                                                     Button::new(("pop-model-load", i))
                                                         .ghost()

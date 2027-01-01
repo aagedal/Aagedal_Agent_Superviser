@@ -18,6 +18,7 @@ mod general_tab;
 mod kit;
 mod knowledge_tab;
 mod logs_tab;
+mod machines_tab;
 mod mcp_tab;
 mod memory_tab;
 mod models_tab;
@@ -107,6 +108,7 @@ pub enum SettingsTab {
     Models,
     Projects,
     Mcp,
+    Machines,
     Knowledge,
     Memory,
     Speech,
@@ -124,6 +126,7 @@ impl SettingsTab {
             | Self::Models
             | Self::Projects
             | Self::Mcp
+            | Self::Machines
             | Self::Knowledge
             | Self::Memory
             | Self::Speech
@@ -145,6 +148,7 @@ impl SettingsTab {
                 Self::Memory,
                 Self::Speech,
                 Self::Mcp,
+                Self::Machines,
                 Self::Logs,
                 Self::About,
             ],
@@ -160,6 +164,7 @@ impl SettingsTab {
                 Some("Agent extras"),
                 &[Self::Knowledge, Self::Memory, Self::Speech, Self::Mcp],
             ),
+            (Some("Network"), &[Self::Machines]),
             (Some("Help"), &[Self::Logs, Self::About]),
         ]
     }
@@ -171,6 +176,7 @@ impl SettingsTab {
             Self::Models => IconName::Box,
             Self::Projects => IconName::FolderOpen,
             Self::Mcp => IconName::Plug,
+            Self::Machines => IconName::Monitor,
             Self::Knowledge => IconName::BookOpen,
             Self::Memory => IconName::Brain,
             Self::Speech => IconName::Mic,
@@ -189,6 +195,7 @@ impl SettingsTab {
             Self::Models => "Download, load and pick the AI models the agent uses",
             Self::Projects => "Project folders and what the agent may do in them",
             Self::Mcp => "Connect extra tools through MCP servers",
+            Self::Machines => "Pair your other machines and use their models",
             Self::Knowledge => "Offline docs, skills and live data the agent can look up",
             Self::Memory => "Notes the agent remembers between chats",
             Self::Speech => "Dictation, read-aloud and voice chat",
@@ -206,6 +213,7 @@ impl SettingsTab {
             Self::Models => "Models",
             Self::Projects => "Projects",
             Self::Mcp => "MCP tools",
+            Self::Machines => "Machines",
             Self::Knowledge => "Knowledge",
             Self::Memory => "Memory",
             Self::Speech => "Speech",
@@ -642,6 +650,15 @@ pub struct SettingsWindow {
     mcp_add_cmd_input: Entity<InputState>,
     mcp_add_args_input: Entity<InputState>,
     mcp_add_url_input: Entity<InputState>,
+    machines_name_input: Entity<InputState>,
+    machines_port_input: Entity<InputState>,
+    machines_address_input: Entity<InputState>,
+    machines_code_input: Entity<InputState>,
+    machines_pair_target: Option<machines_tab::PairTarget>,
+    machines_pairing_busy: bool,
+    machines_pair_models: bool,
+    machines_pair_tasks: bool,
+    confirm_forget_machine: Option<String>,
     logs_files: Vec<logs_tab::LogFileEntry>,
     logs_selected: Option<std::path::PathBuf>,
     logs_view: Option<logs_tab::LogFileView>,
@@ -1013,6 +1030,20 @@ impl SettingsWindow {
         });
         let mcp_add_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://mcp.example.com/mcp"));
+        let peer_settings = backend.app.settings.lock_or_recover().peers.clone();
+        let machines_name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(superviser_core::hardware::local_host_name());
+            s.set_value(peer_settings.name.clone(), window, cx);
+            s
+        });
+        let machines_port_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("47821");
+            s.set_value(peer_settings.port.to_string(), window, cx);
+            s
+        });
+        let machines_address_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("big-box.local or 192.168.1.20"));
+        let machines_code_input = cx.new(|cx| InputState::new(window, cx).placeholder("123 456"));
         let mcp_name_sub = cx.subscribe_in(
             &mcp_add_name_input,
             window,
@@ -1083,7 +1114,8 @@ impl SettingsWindow {
                 | superviser_backend::EventMask::REASONING
                 | superviser_backend::EventMask::KNOWLEDGE
                 | superviser_backend::EventMask::SPEECH
-                | superviser_backend::EventMask::APP_UPDATE,
+                | superviser_backend::EventMask::APP_UPDATE
+                | superviser_backend::EventMask::PEERS,
         );
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
@@ -1166,6 +1198,7 @@ impl SettingsWindow {
                     | AppEvent::VoiceAssistant(_)
                     | AppEvent::LimitPause(_)
                     | AppEvent::Automations => {}
+                    AppEvent::Peers => cx.notify(),
                 })
                 .is_err()
                 {
@@ -1401,6 +1434,15 @@ impl SettingsWindow {
             mcp_add_cmd_input,
             mcp_add_args_input,
             mcp_add_url_input,
+            machines_name_input,
+            machines_port_input,
+            machines_address_input,
+            machines_code_input,
+            machines_pair_target: None,
+            machines_pairing_busy: false,
+            machines_pair_models: true,
+            machines_pair_tasks: false,
+            confirm_forget_machine: None,
             logs_files: Vec::new(),
             logs_selected: None,
             logs_view: None,
@@ -6023,6 +6065,7 @@ impl Render for SettingsWindow {
                     SettingsTab::General
                     | SettingsTab::Projects
                     | SettingsTab::Mcp
+                    | SettingsTab::Machines
                     | SettingsTab::Memory
                     | SettingsTab::Speech
                     | SettingsTab::About => {
@@ -6219,6 +6262,9 @@ impl Render for SettingsWindow {
                                         SettingsTab::Knowledge => {
                                             self.render_knowledge_tab(cx).into_any_element()
                                         }
+                                        SettingsTab::Machines => {
+                                            self.render_machines_tab(cx).into_any_element()
+                                        }
                                         SettingsTab::Mcp => {
                                             self.render_mcp_tab(cx).into_any_element()
                                         }
@@ -6390,6 +6436,7 @@ mod tests {
                 SettingsTab::Memory,
                 SettingsTab::Speech,
                 SettingsTab::Mcp,
+                SettingsTab::Machines,
                 SettingsTab::Logs,
                 SettingsTab::About,
             ]
