@@ -498,6 +498,13 @@ impl<'a> Rtf<'a> {
             // `{\*\unknown …}`: skip the whole group.
             return self.set_dest(Dest::Skip);
         }
+        // `\binN` is followed by N raw bytes in any destination; they must never be read as
+        // RTF (stray braces would unbalance the groups). Pictures keep theirs below.
+        if word == "bin" && dest != Dest::Pict {
+            let n = param.unwrap_or(0).max(0) as usize;
+            self.pos = self.pos.saturating_add(n).min(self.data.len());
+            return;
+        }
         match dest {
             Dest::Skip => return,
             Dest::FontTable => {
@@ -912,6 +919,12 @@ mod tests {
             "{html}"
         );
         assert_eq!(html.matches("<img").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn skips_binary_data_in_skipped_destinations() {
+        let html = body(r"{\rtf1 {\*\blipuid \bin4 {{{{}Hello\par}");
+        assert!(html.contains("Hello"), "{html}");
     }
 
     #[test]
