@@ -1737,30 +1737,13 @@ impl ChatWindow {
             });
         }
 
+        // "Send now" stopped this turn to send a queued follow-up: send it whatever the outcome.
+        let send_now = self.take_send_queued_after_stop();
         // Auto-dispatch the next queued follow-up when the turn finished cleanly and queue isn't paused.
-        if !cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty() {
-            let next = self.queued_followups.remove(0);
-            let backup = next.clone();
-            self.queued_dispatch_secrets = Some(next.secrets);
-            if !self.send_or_prompt_room(
-                next.raw_text,
-                next.display_text,
-                next.prompt_text,
-                next.images,
-                next.referenced_threads,
-                next.pasted_texts,
-                next.quotes,
-                next.active_skill,
-                next.model_id,
-                false,
-                window,
-                cx,
-            ) {
-                if self.pending_send.is_none() {
-                    self.queued_followups.insert(0, backup);
-                }
-                self.queue_paused = true;
-            }
+        if send_now
+            || (!cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty())
+        {
+            self.dispatch_next_queued_followup(window, cx);
         }
     }
 

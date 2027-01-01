@@ -821,6 +821,8 @@ impl ChatWindow {
 
     pub(super) fn save_current_thread_ui_state(&mut self, cx: &App) {
         self.save_active_ask_user_input(cx);
+        // Leaving the thread cancels a pending "Send now"; its queue stays, paused after the stop.
+        self.send_queued_after_stop = None;
         // Snapshot the loaded transcript into our bounded LRU cache so switching back to this
         // thread renders instantaneously instead of blanking and reloading from disk/ACP.
         // Never cache while loading, busy, compacting, checkpointing, or when the transcript

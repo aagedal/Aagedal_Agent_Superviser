@@ -538,6 +538,8 @@ pub struct ChatWindow {
     // Follow-up queue (distinct from mid-turn steering)
     queued_followups: Vec<QueuedFollowup>,
     queue_paused: bool,
+    /// "Send now" stopped this thread's turn: send the first queued follow-up once it ends.
+    send_queued_after_stop: Option<(String, String)>,
     // Turn checkpoints, Rewind menu, and inverse /undo /redo state
     checkpoints: HashSet<usize>,
     can_redo: bool,
@@ -1941,6 +1943,7 @@ impl ChatWindow {
             prompt_history_applying: false,
             queued_followups: Vec::new(),
             queue_paused: false,
+            send_queued_after_stop: None,
             checkpoints: HashSet::new(),
             can_redo: false,
             checkpoint_busy: false,
