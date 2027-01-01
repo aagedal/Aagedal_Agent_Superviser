@@ -221,7 +221,7 @@ pub(crate) fn info_for(app: &App, peer: &PairedPeer) -> PeerInfo {
             }
         }
     }
-    let (has_loaded_model, tasks_running) = crate::peer_tasks::load_info(app);
+    let (has_loaded_model, has_installed_model, tasks_running) = crate::peer_tasks::load_info(app);
     let projects = if peer.grants.tasks == TaskGrant::Off { Vec::new() } else { app.peer_projects() };
     PeerInfo {
         protocol: super::PROTOCOL,
@@ -232,6 +232,7 @@ pub(crate) fn info_for(app: &App, peer: &PairedPeer) -> PeerInfo {
         total_memory: app.hardware.total_memory,
         busy_calls: app.active_call_count(),
         has_loaded_model,
+        has_installed_model,
         tasks_running,
         models,
         projects,

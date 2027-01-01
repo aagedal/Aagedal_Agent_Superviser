@@ -117,6 +117,9 @@ pub struct TaskStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub has_patch: bool,
+    /// What it's doing before the thread starts ("Loading model…").
+    #[serde(default)]
+    pub progress: Option<String>,
     /// Project name on the receiving machine.
     #[serde(default)]
     pub project: String,
@@ -158,6 +161,8 @@ pub struct IncomingTask {
     pub error: Option<String>,
     #[serde(default)]
     pub has_patch: bool,
+    #[serde(default)]
+    pub progress: Option<String>,
     pub received: u64,
     #[serde(default)]
     pub started: Option<u64>,
@@ -172,6 +177,7 @@ impl IncomingTask {
             summary: self.summary.clone(),
             error: self.error.clone(),
             has_patch: self.has_patch,
+            progress: self.progress.clone(),
             project: self.project_name.clone(),
             model: self.model.clone(),
             branch: self.branch.clone(),
@@ -202,6 +208,9 @@ pub struct OutgoingTask {
     /// Project name on the other machine.
     #[serde(default)]
     pub remote_project: String,
+    /// What it's doing there before the thread starts.
+    #[serde(default)]
+    pub progress: Option<String>,
     /// The result patch is saved here.
     #[serde(default)]
     pub has_patch: bool,
@@ -478,6 +487,7 @@ async fn receive(State(st): State<ServerState>, Extension(conn): Extension<Conn>
         summary: None,
         error: None,
         has_patch: false,
+        progress: None,
         received: now,
         started: None,
         updated: now,
@@ -600,6 +610,39 @@ async fn start_incoming(app: &Arc<App>, from_peer: &str, id: &str) {
     app.bus.emit(AppEvent::Peers);
 }
 
+/// The local model a task runs on: the requested one if it's loaded, else any loaded model
+/// (a task never swaps out a model that's in use here), else it loads the requested model if
+/// it's installed here, or this machine's default model.
+async fn task_model(app: &Arc<App>, from_peer: &str, id: &str, hint: Option<&str>) -> anyhow::Result<String> {
+    let loaded = app.loaded_models();
+    let matches = |m: &superviser_core::installed::InstalledModel, h: &str| m.alias == h || m.id == h || m.alias.eq_ignore_ascii_case(h);
+    if let Some(h) = hint
+        && let Some((m, _)) = loaded.iter().find(|(m, _)| matches(m, h))
+    {
+        return Ok(m.id.clone());
+    }
+    if let Some((m, _)) = loaded.iter().find(|(m, _)| !crate::peers::is_remote_model_id(&m.id)) {
+        return Ok(m.id.clone());
+    }
+    let installed = app.installed();
+    let wanted = hint.and_then(|h| installed.iter().find(|m| matches(m, h))).map(|m| m.alias.clone());
+    let label = wanted.clone().unwrap_or_else(|| "a model".into());
+    app.peer_tasks.update_incoming(from_peer, id, |t| t.progress = Some(format!("Loading {label}…")));
+    app.bus.emit(AppEvent::Peers);
+    let res = app.ensure_model_loaded(wanted.clone()).await;
+    app.peer_tasks.update_incoming(from_peer, id, |t| t.progress = None);
+    if let Err(e) = res {
+        bail!("Couldn't load a model on {}: {e}", app.peer_display_name());
+    }
+    let loaded = app.loaded_models();
+    wanted
+        .as_deref()
+        .and_then(|w| loaded.iter().find(|(m, _)| m.alias == w))
+        .or_else(|| loaded.iter().find(|(m, _)| !crate::peers::is_remote_model_id(&m.id)))
+        .map(|(m, _)| m.id.clone())
+        .with_context(|| format!("No model is loaded on {}.", app.peer_display_name()))
+}
+
 async fn start_incoming_inner(app: &Arc<App>, from_peer: &str, id: &str) -> anyhow::Result<()> {
     let t = app
         .peer_tasks
@@ -614,18 +657,10 @@ async fn start_incoming_inner(app: &Arc<App>, from_peer: &str, id: &str) -> anyh
     }
     let here = app.peer_display_name();
     let proj = app.project(&t.project_id).context("that project was removed here")?;
-    if proj.isolation != Isolation::MacosSandbox {
-        bail!("{} runs in a Linux VM on {here}; tasks from other machines need a worktree, which VM projects don't support yet.", proj.name);
-    }
     if !git::status(proj.main()).await.is_repo {
         bail!("{} isn't a Git repository on {here}.", proj.name);
     }
-    let model = t
-        .model_hint
-        .as_deref()
-        .and_then(|hint| app.loaded_models().into_iter().find(|(m, _)| m.alias == hint || m.id == hint).map(|(m, _)| m.id))
-        .or_else(|| app.latest_model().map(|(m, _)| m.id))
-        .with_context(|| format!("No model is loaded on {here}. Load one there and send the task again."))?;
+    let model = task_model(app, from_peer, id, t.model_hint.as_deref()).await?;
 
     let dir = app.peer_tasks.incoming_dir(id);
     if !git::commit_exists(proj.main(), &t.base_commit).await {
@@ -664,8 +699,14 @@ async fn start_incoming_inner(app: &Arc<App>, from_peer: &str, id: &str) -> anyh
     {
         return cleanup(e.context(format!("{}'s uncommitted changes don't apply here", t.from_name))).await;
     }
+    // In a Linux VM the worktree's Git metadata (in the main checkout) isn't mounted.
+    let vm_note = if proj.isolation == Isolation::LinuxVm {
+        " Git commands can't see this worktree's history inside the Linux VM; that's expected, the changes are collected outside it."
+    } else {
+        ""
+    };
     let prompt = format!(
-        "[Task from {from} · {title}]\n\n{prompt}\n\n---\nYou're working in a fresh worktree of this project on {here}, at the same commit and with the same uncommitted changes as on {from}. When you're done, say briefly what you changed and anything left to do. Your changes go back to {from} automatically; don't commit, push or open a pull request unless the task asks for it.",
+        "[Task from {from} · {title}]\n\n{prompt}\n\n---\nYou're working in a fresh worktree of this project on {here}, at the same commit and with the same uncommitted changes as on {from}. When you're done, say briefly what you changed and anything left to do. Your changes go back to {from} automatically; don't commit, push or open a pull request unless the task asks for it.{vm_note}",
         from = t.from_name,
         title = t.title,
         prompt = t.prompt,
@@ -819,7 +860,13 @@ fn score(peer: &PairedPeer, info: &PeerInfo, model: Option<&str>) -> i64 {
     {
         s += 50;
     }
-    s += if info.has_loaded_model { 20 } else { -30 };
+    s += if info.has_loaded_model {
+        20
+    } else if info.has_installed_model {
+        -10 // it loads one first
+    } else {
+        -200
+    };
     s -= 10 * info.busy_calls as i64;
     s -= 25 * info.tasks_running as i64;
     s += (info.total_memory >> 33) as i64; // +1 per 8 GB
@@ -932,6 +979,7 @@ pub async fn send(app: &Arc<App>, opts: SendOptions) -> anyhow::Result<OutgoingT
         model: st.model,
         branch: st.branch,
         remote_project: st.project,
+        progress: st.progress,
         has_patch: false,
         applied: false,
         sent: now,
@@ -987,7 +1035,7 @@ pub async fn refresh(app: &Arc<App>, id: &str) -> bool {
             return false;
         }
     };
-    let changed = st.state != t.state || st.summary != t.summary || st.error != t.error || st.branch != t.branch;
+    let changed = st.state != t.state || st.summary != t.summary || st.error != t.error || st.branch != t.branch || st.progress != t.progress;
     let mut has_patch = t.has_patch;
     if st.state == TaskState::Done && st.has_patch && !t.has_patch {
         has_patch = fetch_patch(app, &t).await.is_ok();
@@ -999,6 +1047,7 @@ pub async fn refresh(app: &Arc<App>, id: &str) -> bool {
         rec.model = st.model.clone();
         rec.branch = st.branch.clone();
         rec.remote_project = st.project.clone();
+        rec.progress = st.progress.clone();
         rec.has_patch = has_patch;
         rec.misses = 0;
     });
@@ -1187,8 +1236,13 @@ pub async fn tick(app: &Arc<App>) -> bool {
 }
 
 /// What this machine reports about its own task load.
-pub(crate) fn load_info(app: &App) -> (bool, usize) {
-    (!app.loaded_models().is_empty(), app.peer_tasks.running_incoming())
+pub(crate) fn load_info(app: &App) -> (bool, bool, usize) {
+    let local = |id: &str| !crate::peers::is_remote_model_id(id);
+    (
+        app.loaded_models().iter().any(|(m, _)| local(&m.id)),
+        !app.installed().is_empty(),
+        app.peer_tasks.running_incoming(),
+    )
 }
 
 // ---- Agent tools ----
@@ -1303,6 +1357,7 @@ pub async fn execute_machine_tool(app: &Arc<App>, ctx: &MachineToolContext, name
                         "preference": v.peer.preference.label(),
                         "loaded_models": info.map(|i| i.models.iter().filter(|m| m.loaded).map(|m| m.alias.clone()).collect::<Vec<_>>()).unwrap_or_default(),
                         "has_loaded_model": info.map(|i| i.has_loaded_model),
+                        "has_installed_model": info.map(|i| i.has_installed_model),
                         "busy_model_calls": info.map(|i| i.busy_calls),
                         "tasks_running": info.map(|i| i.tasks_running),
                         "memory_gb": info.map(|i| i.total_memory >> 30),
@@ -1541,12 +1596,15 @@ mod tests {
         decline(&b, &peer_a.id, &incoming.id);
         assert_eq!(settle(&a, &sent.id).await.state, TaskState::Declined);
 
-        // Allowed: it starts at once; with no model loaded on B it fails, and A hears why.
+        // Allowed: it starts at once; B has no model loaded or installed, so it fails, and A hears why.
         b.peers.set_grants(&peer_a.id, crate::peers::PeerGrants { tasks: TaskGrant::Auto, ..Default::default() });
         let sent = send(&a, opts.clone()).await.unwrap();
         let done = settle(&a, &sent.id).await;
         assert_eq!(done.state, TaskState::Failed);
-        assert!(done.error.as_deref().is_some_and(|e| !e.is_empty()), "{done:?}");
+        assert!(
+            done.error.as_deref().is_some_and(|e| e.contains("Couldn't load a model on Big Box")),
+            "nothing is installed on B, so loading one fails: {done:?}"
+        );
 
         // Tasks off: refused with a clear reason, and nothing is recorded.
         b.peers.set_grants(&peer_a.id, crate::peers::PeerGrants::default());

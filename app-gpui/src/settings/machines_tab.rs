@@ -297,7 +297,7 @@ impl SettingsWindow {
         if let Some(m) = &t.model {
             detail.push_str(&format!(" · {m}"));
         }
-        if let Some(line) = t.error.as_deref().or(t.summary.as_deref()).and_then(first_line) {
+        if let Some(line) = t.error.as_deref().or(t.summary.as_deref()).or(t.progress.as_deref()).and_then(first_line) {
             detail.push_str(&format!(" · {line}"));
         } else if t.state == TaskState::AwaitingApproval {
             detail.push_str(&format!(" · {}", first_line(&t.prompt).unwrap_or_default()));
@@ -347,7 +347,7 @@ impl SettingsWindow {
         if t.misses >= 3 && !t.state.is_final() {
             detail.push_str(" · can't reach it right now");
         }
-        if let Some(line) = t.error.as_deref().or(t.summary.as_deref()).and_then(first_line) {
+        if let Some(line) = t.error.as_deref().or(t.summary.as_deref()).or(t.progress.as_deref()).and_then(first_line) {
             detail.push_str(&format!(" · {line}"));
         }
         let id = t.id.clone();

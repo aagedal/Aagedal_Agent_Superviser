@@ -175,6 +175,9 @@ pub struct PeerInfo {
     /// Whether any model is loaded there (tasks run on its own models).
     #[serde(default)]
     pub has_loaded_model: bool,
+    /// Whether it has models it could load for a task.
+    #[serde(default)]
+    pub has_installed_model: bool,
     /// Tasks from other machines running there.
     #[serde(default)]
     pub tasks_running: usize,
