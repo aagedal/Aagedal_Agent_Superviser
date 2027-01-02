@@ -1,9 +1,9 @@
 //! Pairing with a short code, without trusting the network.
 //!
-//! The machine being paired shows a 6-digit code; the other machine's user types it. Both run
+//! The machine being paired shows an 8-digit code; the other machine's user types it. Both run
 //! SPAKE2 with the code as the password over a TLS connection on which each side presented its own
 //! certificate. SPAKE2 gives an attacker in the middle one guess per attempt instead of an offline
-//! search over a million codes, and the confirmation tags cover both certificate fingerprints as
+//! search over a hundred million codes, and the confirmation tags cover both certificate fingerprints as
 //! each side saw them on the connection, so a relay that terminates TLS ends up with mismatched tags.
 //! After that each side pins the other's fingerprint.
 
@@ -20,17 +20,30 @@ pub const CODE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Attempts (right or wrong) a pairing code allows before it closes.
 pub const CODE_ATTEMPTS: u8 = 5;
 
+/// Digits in a pairing code.
+pub const CODE_DIGITS: usize = 8;
+
 pub fn random_code() -> String {
-    let mut bytes = [0u8; 4];
+    // 64 random bits keep the modulo bias negligible.
+    let mut bytes = [0u8; 8];
     let _ = getrandom::fill(&mut bytes);
-    format!("{:06}", u32::from_le_bytes(bytes) % 1_000_000)
+    format!("{:08}", u64::from_le_bytes(bytes) % 100_000_000)
 }
 
-/// Keeps the digits of what the user typed (`123 456`, `123-456`), if there are exactly six.
+/// A code as shown: `1234 5678`.
+pub fn display_code(code: &str) -> String {
+    match code.get(..4).zip(code.get(4..)) {
+        Some((a, b)) if !b.is_empty() => format!("{a} {b}"),
+        _ => code.to_string(),
+    }
+}
+
+/// Keeps the digits of what the user typed (`1234 5678`, `1234-5678`), if there are exactly
+/// [`CODE_DIGITS`].
 pub fn normalize_code(input: &str) -> Option<String> {
     let digits: String = input.chars().filter(|c| c.is_ascii_digit()).collect();
     let rest_ok = input.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || c == '-');
-    (digits.len() == 6 && rest_ok).then_some(digits)
+    (digits.len() == CODE_DIGITS && rest_ok).then_some(digits)
 }
 
 /// Starts the initiator side; send the message, keep the state for [`finish`].
@@ -132,8 +145,8 @@ mod tests {
 
     #[test]
     fn same_code_pairs_and_a_wrong_code_does_not() {
-        assert!(run("123456", "123456"));
-        assert!(!run("123456", "123457"));
+        assert!(run("12345678", "12345678"));
+        assert!(!run("12345678", "12345679"));
     }
 
     #[test]
@@ -152,12 +165,14 @@ mod tests {
 
     #[test]
     fn normalizes_typed_codes() {
-        assert_eq!(normalize_code("123 456").as_deref(), Some("123456"));
-        assert_eq!(normalize_code("123-456").as_deref(), Some("123456"));
-        assert_eq!(normalize_code("12345"), None);
-        assert_eq!(normalize_code("12a456"), None);
+        assert_eq!(normalize_code("1234 5678").as_deref(), Some("12345678"));
+        assert_eq!(normalize_code("1234-5678").as_deref(), Some("12345678"));
+        assert_eq!(normalize_code("123456"), None, "old 6-digit codes are refused");
+        assert_eq!(normalize_code("1234567"), None);
+        assert_eq!(normalize_code("12a45678"), None);
+        assert_eq!(display_code("12345678"), "1234 5678");
         let code = random_code();
-        assert_eq!(code.len(), 6);
+        assert_eq!(code.len(), CODE_DIGITS);
         assert!(code.chars().all(|c| c.is_ascii_digit()));
     }
 
