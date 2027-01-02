@@ -7,9 +7,9 @@ All notable changes to **Agent Superviser** are documented in this file.
 ## [1.4.0] - 2027-01-02
 
 ### Entropy `v0.23.0`
-- **Upgraded Entropy harness (`v0.22.0` → `v0.23.0`)**: Before saying tests or the build pass, the agent is asked to run the check if it edited files since the last run, the run failed, or it skipped a check you asked for. At the step limit it writes a real summary instead of a canned message. Shell commands ending in `&` now run as tracked background jobs, and the agent is told when one finishes. Tool-call errors are clearer, and an interrupted edit is reported accurately on `/continue`.
-- **Safer sandboxed commands**: Commands in Entropy's sandbox can no longer read Agent Superviser's local API key. The agent can no longer edit files inside `.git` without a command you approve. Git in agent commands no longer treats a look-alike bare repository as real.
-- **Reprocess notices**: On a long conversation, changing the model or the tool list shows how many tokens the model will read again. In Superviser this includes switching a built-in thread between Plan and Build, since Plan mode offers fewer tools.
+- **Upgraded Entropy harness (`v0.22.0` → `v0.23.0`)**: Before saying tests or the build pass, the agent is asked to run the check if it edited files since the last run, the run failed, or it skipped a check you asked for. At the step limit it writes a real summary instead of a canned message. Shell commands ending in `&` now run as tracked background jobs, and the agent is told when one finishes. Tool-call errors are clearer, and an interrupted edit is reported accurately on `/continue`. (#154)
+- **Safer sandboxed commands**: Commands in Entropy's sandbox can no longer read Agent Superviser's local API key. The agent can no longer edit files inside `.git` without a command you approve. Git in agent commands no longer treats a look-alike bare repository as real. (#154)
+- **Reprocess notices**: On a long conversation, changing the model or the tool list shows how many tokens the model will read again. In Superviser this includes switching a built-in thread between Plan and Build, since Plan mode offers fewer tools. (#154)
 
 ### Fixes
 - **Machines**: A finished task's changes are no longer lost when downloading them fails once. Approving twice no longer starts a task twice. A task cancelled while its model loads no longer starts anyway. Machines turned off also refuses connections that were already open. Old tasks' patch files are deleted with them (#152).
