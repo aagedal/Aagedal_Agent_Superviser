@@ -753,7 +753,10 @@ static MONTH_DAY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("month day regex")
 });
 static WEEKDAY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\b").expect("weekday regex")
+    Regex::new(
+        r"(?i)\b(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs?(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b",
+    )
+    .expect("weekday regex")
 });
 
 /// The usage limit an error text describes, e.g. Claude's "You've hit your 5-hour limit ·
@@ -1002,7 +1005,8 @@ pub fn format_countdown(at_unix: i64, now_unix: i64) -> String {
     } else if hours > 0 {
         if mins > 0 { format!("{hours}h {mins}m") } else { format!("{hours}h") }
     } else {
-        format!("{}m", (secs + 59) / 60)
+        let mins = (secs + 59) / 60;
+        if mins >= 60 { "1h".into() } else { format!("{mins}m") }
     }
 }
 
@@ -1100,6 +1104,9 @@ mod tests {
         assert_eq!(p("You've hit your weekly limit · resets Jan 5, 10am (Europe/Oslo)"), Some(at(2027, 1, 5, 10, 0).timestamp()));
         assert_eq!(p("try again at Jan 2nd, 2027 3:41 PM."), Some(at(2027, 1, 2, 15, 41).timestamp()));
         assert_eq!(p("Your limit will reset at 23:05."), Some(at(2026, 12, 30, 23, 5).timestamp()));
+        // Words that merely start like a weekday don't move the day.
+        assert_eq!(p("Your limit resets at 11pm, thus please wait"), Some(at(2026, 12, 30, 23, 0).timestamp()));
+        assert_eq!(p("resets at 9am. Monthly plans available"), Some(at(2026, 12, 31, 9, 0).timestamp()));
         assert_eq!(p("Try again in 2 days 3 hours 4 minutes."), Some(now.timestamp() + 2 * 86_400 + 3 * 3_600 + 4 * 60));
         assert_eq!(p("Usage limit reached, resets in 1h 30m"), Some(now.timestamp() + 5_400));
         assert_eq!(p("Claude AI usage limit reached|1798665600"), Some(1_798_665_600));
@@ -1262,5 +1269,6 @@ mod tests {
         assert_eq!(format_countdown(1_000 + 3_600 + 23 * 60, 1_000), "1h 23m");
         assert_eq!(format_countdown(1_000 + 2 * 86_400 + 4 * 3_600, 1_000), "2d 4h");
         assert_eq!(format_countdown(1_000 + 5 * 3_600, 1_000), "5h");
+        assert_eq!(format_countdown(1_000 + 3_541, 1_000), "1h");
     }
 }

@@ -152,7 +152,12 @@ struct Ctx<'a> {
     lists: ListStyles,
     images: ImageBudget,
     notes: Vec<String>,
+    /// Table cells still allowed in the preview, counting each repeated copy (and the cells of
+    /// nested tables it carries), so repeats can't multiply into a huge page.
+    table_cells_left: usize,
 }
+
+const MAX_TABLE_CELLS: usize = 200_000;
 
 impl Ctx<'_> {
     fn chain(&self, name: Option<&str>) -> Vec<&OdfStyle> {
@@ -476,19 +481,33 @@ impl Ctx<'_> {
                 .unwrap_or(1)
                 .clamp(1, 50);
             let mut row = Vec::new();
+            let row_start = self.table_cells_left;
             for tc in tr.elements().take(1_000) {
                 if tc.name != "table-cell" {
                     // Covered cells belong to a spanning neighbour.
                     continue;
                 }
+                if self.table_cells_left == 0 {
+                    break;
+                }
+                let cell_start = self.table_cells_left;
                 let mut cell_html = String::new();
                 self.render_blocks(tc, None, &mut cell_html, depth + 1);
+                self.table_cells_left = self.table_cells_left.saturating_sub(1);
+                // What one copy of this cell costs, nested tables included.
+                let weight = (cell_start - self.table_cells_left).max(1);
                 let repeat_cols = tc
                     .attr("number-columns-repeated")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(1)
                     .clamp(1, 50);
-                for _ in 0..repeat_cols {
+                for i in 0..repeat_cols {
+                    if i > 0 {
+                        if self.table_cells_left < weight {
+                            break;
+                        }
+                        self.table_cells_left -= weight;
+                    }
                     row.push(Cell {
                         html: cell_html.clone(),
                         colspan: tc
@@ -504,7 +523,14 @@ impl Ctx<'_> {
                     });
                 }
             }
-            for _ in 0..repeat {
+            let row_weight = (row_start - self.table_cells_left).max(1);
+            for i in 0..repeat {
+                if i > 0 {
+                    if self.table_cells_left < row_weight {
+                        break;
+                    }
+                    self.table_cells_left -= row_weight;
+                }
                 rows.push(row.clone());
             }
         }
@@ -562,6 +588,7 @@ pub(super) fn convert(path: &Path) -> anyhow::Result<Converted> {
         lists,
         images: ImageBudget::default(),
         notes: Vec::new(),
+        table_cells_left: MAX_TABLE_CELLS,
     };
     let mut out = String::new();
     ctx.render_blocks(text, None, &mut out, 0);
@@ -591,6 +618,30 @@ mod tests {
     use super::*;
     use crate::preview::render_document_preview;
     use crate::preview::test_support::{assert_sanitized, tiny_png, write_zip};
+
+    #[test]
+    fn repeated_cells_in_nested_tables_stay_bounded() {
+        let mut inner = "<text:p>x</text:p>".to_string();
+        for _ in 0..4 {
+            inner = format!(
+                r#"<table:table><table:table-row table:number-rows-repeated="50"><table:table-cell table:number-columns-repeated="50">{inner}</table:table-cell></table:table-row></table:table>"#
+            );
+        }
+        let content = format!(
+            r#"<office:document-content xmlns:office="o" xmlns:text="t" xmlns:table="tb"><office:body><office:text>{inner}</office:text></office:body></office:document-content>"#
+        );
+        let dir = std::env::temp_dir().join(format!("sv-odt-bomb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bomb.odt");
+        write_zip(
+            &path,
+            &[("mimetype", b"application/vnd.oasis.opendocument.text"), ("content.xml", content.as_bytes())],
+        );
+        let preview = render_document_preview(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let cells = preview.body_html.matches("<td").count();
+        assert!(cells > 0 && cells <= MAX_TABLE_CELLS, "{cells}");
+    }
 
     #[test]
     fn parses_odf_lengths() {
