@@ -4,7 +4,7 @@
 //! Local first, and off until turned on in Settings → Machines:
 //! - **Discovery** (`discovery`) advertises `_superviser._tcp` over mDNS with only an id, a name,
 //!   the app version and whether a pairing code is open. Finding a machine doesn't trust it.
-//! - **Pairing** (`pairing`) binds both certificates to a 6-digit code with SPAKE2; each side
+//! - **Pairing** (`pairing`) binds both certificates to an 8-digit code with SPAKE2; each side
 //!   then pins the other's certificate fingerprint (`identity`, `tls`).
 //! - **Peer API** (`server`) serves paired machines over mutual TLS, admitting only pinned
 //!   fingerprints, and only what this machine granted each of them ([`PeerGrants`]; grants are
@@ -57,6 +57,9 @@ pub struct PeerGrants {
     /// Send tasks to run here.
     #[serde(default)]
     pub tasks: TaskGrant,
+    /// Update this app when asked: download a release right away, restart once nothing runs.
+    #[serde(default)]
+    pub updates: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -187,6 +190,10 @@ pub struct PeerInfo {
     /// Project names tasks can be sent to (empty without the tasks grant).
     #[serde(default)]
     pub projects: Vec<PeerProject>,
+    /// Its app update state, so machines can be kept on the same version (`None` from versions
+    /// before remote updates).
+    #[serde(default)]
+    pub update: Option<crate::peer_updates::UpdateInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -818,7 +825,7 @@ impl Peers {
 
     /// Pairs with the machine at `address` using the code it shows.
     pub async fn pair_with(&self, app: &Arc<crate::state::App>, address: &str, code: &str) -> anyhow::Result<PairedPeer> {
-        let code = pairing::normalize_code(code).ok_or_else(|| anyhow::anyhow!("Enter the 6-digit code shown on the other machine."))?;
+        let code = pairing::normalize_code(code).ok_or_else(|| anyhow::anyhow!("Enter the 8-digit code shown on the other machine."))?;
         let identity = self.identity()?;
         let address = normalize_address(address);
         let mut peer = client::pair(&identity, &app.peer_display_name(), &address, &code).await?;
@@ -945,12 +952,12 @@ mod tests {
         let b_addr = format!("127.0.0.1:{}", b.peers.port().unwrap());
 
         // No code open: refused.
-        let err = a.peers.pair_with(&a, &b_addr, "123456").await.unwrap_err();
+        let err = a.peers.pair_with(&a, &b_addr, "12345678").await.unwrap_err();
         assert!(format!("{err:#}").contains("No pairing code is open"), "{err:#}");
 
         // Wrong code: refused and the attempt is spent.
-        let code = b.peers.open_pairing(PeerGrants { models: true, load_models: false, tasks: TaskGrant::Ask });
-        let wrong = if code == "000000" { "000001" } else { "000000" };
+        let code = b.peers.open_pairing(PeerGrants { models: true, tasks: TaskGrant::Ask, ..Default::default() });
+        let wrong = if code == "00000000" { "00000001" } else { "00000000" };
         let err = a.peers.pair_with(&a, &b_addr, wrong).await.unwrap_err();
         assert!(format!("{err:#}").contains("didn't match"), "{err:#}");
         assert_eq!(b.peers.pairing_window().unwrap().2, pairing::CODE_ATTEMPTS - 1);
@@ -1026,7 +1033,7 @@ mod tests {
     #[test]
     fn grants_default_to_nothing_and_settings_to_off() {
         let g = PeerGrants::default();
-        assert!(!g.models && !g.load_models && g.tasks == TaskGrant::Off);
+        assert!(!g.models && !g.load_models && g.tasks == TaskGrant::Off && !g.updates);
         let s: PeerSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(s, PeerSettings::default());
         assert!(!s.enabled);

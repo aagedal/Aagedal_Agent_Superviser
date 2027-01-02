@@ -1,12 +1,16 @@
 //! Settings → Machines: find other Agent Superviser machines on the network, pair with a code,
-//! and choose what each paired machine may do here (use models, load models, send tasks).
-//! Off by default; nothing is shared until two machines pair, and grants are one-way.
+//! and choose what each paired machine may do here (use models, load models, send tasks, update
+//! this app). Off by default; nothing is shared until two machines pair, and grants are one-way.
+//! Versions shows what every machine runs and updates them together.
 
 use gpui_kit::AnyElement;
 use gpui_kit::component::switch::Switch;
 use superviser_backend::peer_tasks::{self, IncomingTask, OutgoingTask, TaskState};
+use superviser_backend::peer_updates::{self, UpdateInfo};
+use superviser_core::app_update::{AppUpdateStatus, is_newer_version};
 use superviser_backend::peers::{
     DiscoveredPeer, PeerGrants, PeerPreference, PeerSettings, PeerView, TaskGrant, identity::display_fingerprint,
+    pairing::display_code,
 };
 
 use super::kit;
@@ -45,6 +49,7 @@ impl SettingsWindow {
             models: self.machines_pair_models,
             load_models: false,
             tasks: if self.machines_pair_tasks { TaskGrant::Ask } else { TaskGrant::Off },
+            updates: self.machines_pair_updates,
         };
         self.backend.app.peers.open_pairing(grants);
         // Tick the countdown while the code is open.
@@ -216,6 +221,10 @@ impl SettingsWindow {
             page = page.child(kit::section("On this network", self.render_discovered_rows(p, cx), p));
         }
         let views = app.peers.views();
+        if running && !views.is_empty() {
+            let (trailing, rows) = self.render_versions(&views, p, cx);
+            page = page.child(kit::section_with_trailing("Versions", trailing, rows, p));
+        }
         let paired_rows: Vec<AnyElement> = if views.is_empty() {
             vec![kit::empty_row("No paired machines yet.", p)]
         } else {
@@ -402,7 +411,7 @@ impl SettingsWindow {
     fn render_pairing_code_row(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         match self.backend.app.peers.pairing_window() {
             Some((code, secs, attempts)) => {
-                let shown = format!("{} {}", &code[..3], &code[3..]);
+                let shown = display_code(&code);
                 kit::row_body(
                     h_flex()
                         .w_full()
@@ -468,6 +477,18 @@ impl SettingsWindow {
                             )))
                             .child(div().text_xs().text_color(p.muted).child("Send tasks (ask each time)")),
                     )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(Switch::new("machines-pair-updates").checked(self.machines_pair_updates).on_click(cx.listener(
+                                |this, checked: &bool, _, cx| {
+                                    this.machines_pair_updates = *checked;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(div().text_xs().text_color(p.muted).child("Update this app")),
+                    )
                     .child(Button::new("machines-code-open").small().primary().label("Show code").on_click(cx.listener(
                         |this, _, _, cx| this.open_pairing_code(cx),
                     ))),
@@ -481,7 +502,7 @@ impl SettingsWindow {
         h_flex()
             .gap_1p5()
             .items_center()
-            .child(div().w(px(110.0)).child(Input::new(&self.machines_code_input).small()))
+            .child(div().w(px(130.0)).child(Input::new(&self.machines_code_input).small()))
             .child(
                 Button::new((id, 0usize))
                     .small()
@@ -591,6 +612,7 @@ impl SettingsWindow {
         let (g1, id1) = (grants.clone(), id.clone());
         let (g2, id2) = (grants.clone(), id.clone());
         let (g3, id3) = (grants.clone(), id.clone());
+        let (g4, id4) = (grants.clone(), id.clone());
         let id_pref = id.clone();
         let takes_tasks = live.info.as_ref().is_some_and(|i| i.grants.tasks != TaskGrant::Off);
         let id_forget = id.clone();
@@ -653,6 +675,19 @@ impl SettingsWindow {
                         },
                         p,
                     )),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(Switch::new(("machines-g-updates", i)).checked(grants.updates).on_click(cx.listener(
+                        move |this, checked: &bool, _, cx| {
+                            let mut g = g4.clone();
+                            g.updates = *checked;
+                            this.set_machine_grants(&id4, g, cx);
+                        },
+                    )))
+                    .child(div().text_xs().text_color(p.muted).child("Update this app when asked")),
             );
 
         let controls = h_flex()
@@ -770,6 +805,157 @@ impl SettingsWindow {
             })
             .into_any_element()
     }
+
+    /// Versions: what this machine and each paired machine run, and updating them together so
+    /// none gets ahead.
+    fn render_versions(&self, views: &[PeerView], p: Palette, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
+        let app = &self.backend.app;
+        let current = env!("CARGO_PKG_VERSION");
+        let target = peer_updates::target_version(app);
+        let local = app.update_info();
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        let mut versions: Vec<&str> = vec![current];
+        for v in views {
+            if let Some(info) = v.live.info.as_ref().filter(|_| v.live.online)
+                && !versions.contains(&info.version.as_str())
+            {
+                versions.push(&info.version);
+            }
+        }
+        if versions.len() > 1 {
+            rows.push(kit::row_body(
+                div().text_xs().text_color(p.warn).child(format!(
+                    "These machines run different versions ({}), so something may work on one and not another. Update all to v{target} to line them up.",
+                    versions.iter().map(|v| format!("v{v}")).collect::<Vec<_>>().join(", ")
+                )),
+            ));
+        }
+
+        // This machine.
+        let local_behind = is_newer_version(&target, current);
+        let local_busy = local.downloading.is_some() || local.ready.as_deref() == Some(target.as_str());
+        let mut local_control = h_flex().gap_1p5().items_center();
+        if local.restart_when_idle {
+            local_control = local_control
+                .child(Button::new("machines-ver-restart").xsmall().primary().label("Restart now").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let AppUpdateStatus::ReadyToInstall(staged) = this.backend.app.app_update_status() {
+                            this.apply_staged_app_update(staged, cx);
+                        }
+                    },
+                )))
+                .child(Button::new("machines-ver-norestart").xsmall().ghost().label("Don't restart").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.backend.app.cancel_restart_when_idle();
+                        cx.notify();
+                    },
+                )));
+        } else if local_behind && !local_busy {
+            let t = target.clone();
+            local_control = local_control.child(Button::new("machines-ver-update-self").xsmall().ghost().label("Update").on_click(
+                cx.listener(move |this, _, _, cx| this.update_machines(None, t.clone(), cx)),
+            ));
+        }
+        rows.push(kit::row(
+            format!("This machine · v{current}"),
+            Some(version_status(current, Some(&local), &target, true).into()),
+            local_control,
+            p,
+        ));
+
+        // Paired machines.
+        let mut any_behind = local_behind && !local_busy;
+        for (i, v) in views.iter().enumerate() {
+            let Some(info) = v.live.info.as_ref().filter(|_| v.live.online) else {
+                rows.push(kit::row(v.peer.name.clone(), Some("Offline".into()), div(), p));
+                continue;
+            };
+            let upd = info.update.as_ref();
+            let behind = is_newer_version(&target, &info.version);
+            let busy = upd.is_some_and(|u| u.downloading.is_some() || u.ready.as_deref() == Some(target.as_str()));
+            let control: AnyElement = if !behind || busy {
+                div().into_any_element()
+            } else if !info.grants.updates {
+                div().text_xs().text_color(p.muted).child("Update it there").into_any_element()
+            } else {
+                any_behind = true;
+                let (id, t) = (v.peer.id.clone(), target.clone());
+                Button::new(("machines-ver-update", i))
+                    .xsmall()
+                    .ghost()
+                    .label("Update")
+                    .on_click(cx.listener(move |this, _, _, cx| this.update_machines(Some(id.clone()), t.clone(), cx)))
+                    .into_any_element()
+            };
+            let mut status = version_status(&info.version, upd, &target, false);
+            if behind && !busy && !info.grants.updates {
+                status.push_str(" · doesn't take updates from this machine (turn on \"Update this app when asked\" for it there)");
+            } else if behind && upd.is_none() {
+                status.push_str(" · too old to update from here");
+            }
+            rows.push(kit::row(format!("{} · v{}", v.peer.name, info.version), Some(status.into()), control, p));
+        }
+
+        let busy = self.machines_updating;
+        let t = target.clone();
+        let trailing = Button::new("machines-ver-update-all")
+            .xsmall()
+            .ghost()
+            .label(if busy { "Updating…".to_string() } else { format!("Update all to v{target}") })
+            .disabled(busy || !any_behind)
+            .on_click(cx.listener(move |this, _, _, cx| this.update_all_machines(t.clone(), cx)))
+            .into_any_element();
+        (trailing, rows)
+    }
+
+    /// Updates one machine (`None`: this one) to `version`.
+    fn update_machines(&mut self, peer: Option<String>, version: String, cx: &mut Context<Self>) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = match peer {
+                Some(id) => peer_updates::request_peer_update(&app, &id, &version).await,
+                None => app.update_to(&version).await,
+            };
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(e)) = rx.await {
+                let _ = this.update(cx, |this, cx| this.set_notice(e, true, cx));
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn update_all_machines(&mut self, version: String, cx: &mut Context<Self>) {
+        self.machines_updating = true;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let v = version.clone();
+        self.backend.tokio.spawn(async move {
+            let _ = tx.send(peer_updates::update_all(&app, &v).await);
+        });
+        cx.spawn(async move |this, cx| {
+            let problems = rx.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.machines_updating = false;
+                if problems.is_empty() {
+                    this.set_notice(
+                        format!("Updating to v{version}. Each machine downloads it now and restarts once nothing is running there."),
+                        false,
+                        cx,
+                    );
+                } else {
+                    this.set_notice(problems.join("\n"), true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
 }
 
 fn first_line(text: &str) -> Option<String> {
@@ -777,4 +963,32 @@ fn first_line(text: &str) -> Option<String> {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(|l| l.chars().take(140).collect())
+}
+
+/// One machine's line under Versions: where its update is, or whether it is behind `target`.
+fn version_status(version: &str, upd: Option<&UpdateInfo>, target: &str, this_machine: bool) -> String {
+    if let Some(u) = upd {
+        if let Some(v) = &u.ready {
+            return if u.restart_when_idle {
+                format!("v{v} downloaded · restarts once nothing is running")
+            } else if !u.can_restart && this_machine {
+                format!("v{v} downloaded · install it from Settings → About")
+            } else if !u.can_restart {
+                format!("v{v} downloaded · install it on that machine")
+            } else {
+                format!("v{v} downloaded · restart to update")
+            };
+        }
+        if let Some(v) = &u.downloading {
+            return format!("Downloading v{v}…");
+        }
+        if let Some(e) = &u.error {
+            return format!("Update failed: {}", first_line(e).unwrap_or_default());
+        }
+    }
+    if is_newer_version(target, version) {
+        format!("v{target} is available")
+    } else {
+        "Up to date".into()
+    }
 }

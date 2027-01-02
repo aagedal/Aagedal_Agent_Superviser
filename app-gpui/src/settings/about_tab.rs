@@ -213,7 +213,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn apply_staged_app_update(&mut self, staged: StagedAppUpdate, cx: &mut Context<Self>) {
+    pub(super) fn apply_staged_app_update(&mut self, staged: StagedAppUpdate, cx: &mut Context<Self>) {
         match staged {
             StagedAppUpdate::MacosAppBundle { .. } => {
                 if self.about_applying_update {
