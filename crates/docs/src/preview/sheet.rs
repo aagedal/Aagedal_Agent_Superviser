@@ -352,8 +352,9 @@ fn stream_sheet<'a>(
     mut next: impl FnMut() -> anyhow::Result<Option<Cell<DataRef<'a>>>>,
 ) -> anyhow::Result<StreamedGrid> {
     let blank = || cell_display(&Data::Empty);
-    // (row, col, value) for cells that may fall inside the window; rows arrive in order, so the
-    // first cell's row is the top row, while the leftmost column is only known at the end.
+    // (row, col, value) for cells that may fall inside the window. Rows normally arrive in
+    // order, but nothing enforces the `r=` attributes, so the top row (like the leftmost column)
+    // is only known at the end.
     let mut kept: Vec<(usize, usize, RenderedCell)> = Vec::new();
     let mut top: Option<usize> = None;
     let mut left = usize::MAX;
@@ -366,7 +367,14 @@ fn stream_sheet<'a>(
         }
         let (r, c) = cell.get_position();
         let (r, c) = (r as usize, c as usize);
-        let first = *top.get_or_insert(r);
+        let first = match top {
+            Some(t) if t <= r => t,
+            _ => {
+                top = Some(r);
+                kept.retain(|&(kr, _, _)| kr < r + MAX_PREVIEW_ROWS);
+                r
+            }
+        };
         bottom = bottom.max(r);
         right = right.max(c);
         // Below the window: keep counting for the "of N rows" total, but store nothing.
@@ -643,6 +651,21 @@ mod tests {
         assert!(grid.rows[0].iter().all(|(v, _)| v.is_empty()));
         assert_eq!(grid.rows[1][0].0, "2");
         assert_eq!(grid.rows[2][1].0, "3");
+    }
+
+    #[test]
+    fn streamed_sheet_tolerates_rows_out_of_order() {
+        let cells = vec![
+            Cell::new((4, 0), DataRef::Float(1.0)),
+            Cell::new((0, 0), DataRef::Float(2.0)),
+        ];
+        let mut it = cells.into_iter();
+        let dims = Dimensions { start: (0, 0), end: (0, 0) };
+        let grid = stream_sheet(dims, || Ok(it.next())).unwrap();
+        assert_eq!(grid.first_row, 0);
+        assert_eq!(grid.total_rows, 5);
+        assert_eq!(grid.rows[0][0].0, "2");
+        assert_eq!(grid.rows[4][0].0, "1");
     }
 
     #[test]

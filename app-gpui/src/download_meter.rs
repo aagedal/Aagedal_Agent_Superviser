@@ -15,6 +15,8 @@ const MIN_SPAN: Duration = Duration::from_millis(1500);
 #[derive(Clone, Debug)]
 pub struct DownloadMeter {
     samples: VecDeque<(Instant, u64)>,
+    /// The last sample restarted the count; the next one replaces it as the baseline.
+    rebase_next: bool,
 }
 
 impl DownloadMeter {
@@ -25,7 +27,7 @@ impl DownloadMeter {
     fn starting_at(done: u64, at: Instant) -> Self {
         let mut samples = VecDeque::new();
         samples.push_back((at, done));
-        Self { samples }
+        Self { samples, rebase_next: false }
     }
 
     /// Records the download's byte count now.
@@ -34,8 +36,13 @@ impl DownloadMeter {
     }
 
     fn record_at(&mut self, done: u64, at: Instant) {
-        // The count went backwards (a restarted file): measure afresh.
+        // The count went backwards (a restarted file or a resumed download): measure afresh.
         if self.samples.back().is_some_and(|&(_, last)| done < last) {
+            self.samples.clear();
+            self.rebase_next = true;
+        } else if std::mem::take(&mut self.rebase_next) {
+            // A resumed download first reports 0 bytes, then the bytes already on disk; using
+            // the 0 as the baseline would show those as a huge burst of speed.
             self.samples.clear();
         }
         self.samples.push_back((at, done));
@@ -194,5 +201,18 @@ mod tests {
         );
         m.record_at(1_000, at(3));
         assert_eq!(m.summary_at(1_000, 10_000, at(3)), "", "restarted file measures afresh");
+    }
+
+    #[test]
+    fn resumed_bytes_on_disk_are_not_counted_as_speed() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut m = DownloadMeter::starting_at(5_000_000_000, t0);
+        // Resume: a 0-byte start event, then the 5 GB already on disk, then 1 MB/s.
+        m.record_at(0, at(1));
+        m.record_at(5_000_000_000, at(2));
+        m.record_at(5_002_000_000, at(4));
+        let rate = m.rate_at(at(4)).unwrap();
+        assert!((rate - 1e6).abs() < 0.1e6, "{rate}");
     }
 }

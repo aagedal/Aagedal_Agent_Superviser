@@ -182,8 +182,12 @@ async fn pair_confirm(
     }
 }
 
-/// The paired machine on the other end of `conn`, or a 403 response.
+/// The paired machine on the other end of `conn`, or a 403 (503 while Machines is off) response.
 pub(crate) fn paired(app: &App, conn: &Conn) -> Result<PairedPeer, Response> {
+    // Connections accepted before Machines was turned off outlive the accept loop.
+    if !app.peers.is_running() {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "Machines is turned off on this machine."));
+    }
     app.peers.peer_by_fingerprint(&conn.fingerprint).ok_or_else(|| {
         error(
             StatusCode::FORBIDDEN,

@@ -4964,8 +4964,15 @@ impl App {
             return;
         }
         if let Some(paused) = self.paused_downloads.remove(id) {
-            // Other paused downloads may share a folder (knowledge); keep theirs.
-            let shared = self.paused_downloads.partial_dirs(&self.paths);
+            // Other paused or running downloads may share a folder (knowledge); keep theirs.
+            let mut shared = self.paused_downloads.partial_dirs(&self.paths);
+            shared.extend(
+                self.resumable_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .flat_map(|k| k.partial_dirs(&self.paths)),
+            );
             for dir in paused.resume.partial_dirs(&self.paths) {
                 if !shared.contains(&dir) {
                     crate::paused_downloads::remove_partials_in(&dir);

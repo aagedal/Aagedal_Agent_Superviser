@@ -47,6 +47,8 @@ const MAX_PROMPT_CHARS: usize = 120_000;
 const MAX_SUMMARY_CHARS: usize = 4_000;
 /// Keep this many finished tasks each way.
 const KEEP_FINISHED: usize = 50;
+/// Polls that may fail to fetch a finished task's changes before it is settled without them.
+const PATCH_FETCH_RETRIES: u32 = 5;
 
 // ---- Wire ----
 
@@ -256,12 +258,19 @@ impl PeerTasks {
     }
 
     fn save(&self) {
-        let bytes = {
+        let (bytes, trimmed_in, trimmed_out) = {
             let mut store = self.lock();
-            trim_finished(&mut store.incoming, |t| t.state.is_final(), |t| t.updated);
-            trim_finished(&mut store.outgoing, |t| t.state.is_final(), |t| t.updated);
-            serde_json::to_vec_pretty(&*store)
+            let ins = trim_finished(&mut store.incoming, |t| t.state.is_final(), |t| t.updated);
+            let outs = trim_finished(&mut store.outgoing, |t| t.state.is_final(), |t| t.updated);
+            (serde_json::to_vec_pretty(&*store), ins, outs)
         };
+        // Trimmed tasks' files (patches up to MAX_CHANGES_BYTES) go with them.
+        for t in trimmed_in {
+            let _ = std::fs::remove_dir_all(self.incoming_dir(&t.id));
+        }
+        for t in trimmed_out {
+            let _ = std::fs::remove_file(self.outgoing_patch(&t.id));
+        }
         match bytes {
             Ok(b) => {
                 if let Err(e) = superviser_core::paths::write_private(&self.store_path, &b) {
@@ -357,15 +366,18 @@ impl PeerTasks {
     }
 }
 
-fn trim_finished<T>(list: &mut Vec<T>, is_final: impl Fn(&T) -> bool, updated: impl Fn(&T) -> u64) {
+/// Drops all but the newest [`KEEP_FINISHED`] finished entries, returning the dropped ones.
+fn trim_finished<T>(list: &mut Vec<T>, is_final: impl Fn(&T) -> bool, updated: impl Fn(&T) -> u64) -> Vec<T> {
     let finished = list.iter().filter(|t| is_final(t)).count();
     if finished <= KEEP_FINISHED {
-        return;
+        return Vec::new();
     }
     let mut stamps: Vec<u64> = list.iter().filter(|t| is_final(t)).map(&updated).collect();
     stamps.sort_unstable();
     let cutoff = stamps[finished - KEEP_FINISHED];
-    list.retain(|t| !is_final(t) || updated(t) >= cutoff);
+    let (kept, dropped): (Vec<T>, Vec<T>) = std::mem::take(list).into_iter().partition(|t| !is_final(t) || updated(t) >= cutoff);
+    *list = kept;
+    dropped
 }
 
 // ---- Receiving side ----
@@ -564,15 +576,18 @@ fn cancel_incoming(app: &App, t: &IncomingTask) -> IncomingTask {
 
 /// Approves a task waiting here and starts it.
 pub fn approve(app: &Arc<App>, from_peer: &str, id: &str) {
-    let Some(t) = app.peer_tasks.update_incoming(from_peer, id, |t| {
+    let mut approved = false;
+    let Some(_) = app.peer_tasks.update_incoming(from_peer, id, |t| {
         if t.state == TaskState::AwaitingApproval {
             t.state = TaskState::Running;
+            approved = true;
         }
     }) else {
         return;
     };
     app.bus.emit(AppEvent::Peers);
-    if t.state == TaskState::Running && t.session_id.is_none() {
+    // Only the call that made the change starts the task, so a double click can't start it twice.
+    if approved {
         let app = app.clone();
         let (from, id) = (from_peer.to_string(), id.to_string());
         tokio::spawn(async move { start_incoming(&app, &from, &id).await });
@@ -643,6 +658,14 @@ async fn task_model(app: &Arc<App>, from_peer: &str, id: &str, hint: Option<&str
         .with_context(|| format!("No model is loaded on {}.", app.peer_display_name()))
 }
 
+fn still_running(app: &App, from_peer: &str, id: &str) -> bool {
+    app.peer_tasks
+        .lock()
+        .incoming
+        .iter()
+        .any(|t| t.id == id && t.from_peer == from_peer && t.state == TaskState::Running)
+}
+
 async fn start_incoming_inner(app: &Arc<App>, from_peer: &str, id: &str) -> anyhow::Result<()> {
     let t = app
         .peer_tasks
@@ -661,6 +684,10 @@ async fn start_incoming_inner(app: &Arc<App>, from_peer: &str, id: &str) -> anyh
         bail!("{} isn't a Git repository on {here}.", proj.name);
     }
     let model = task_model(app, from_peer, id, t.model_hint.as_deref()).await?;
+    // Loading a model can take minutes; the task may have been cancelled meanwhile.
+    if !still_running(app, from_peer, id) {
+        return Ok(());
+    }
 
     let dir = app.peer_tasks.incoming_dir(id);
     if !git::commit_exists(proj.main(), &t.base_commit).await {
@@ -727,13 +754,17 @@ async fn start_incoming_inner(app: &Arc<App>, from_peer: &str, id: &str) -> anyh
     let title = format!("From {}: {}", t.from_name, t.title);
     let _ = app.set_chat_title(&t.project_id, &sid, Some(title.clone()));
     let model_name = app.find_model(&model).map(|m| m.alias).unwrap_or_else(|| model.clone());
-    app.peer_tasks.update_incoming(from_peer, id, |rec| {
+    let rec = app.peer_tasks.update_incoming(from_peer, id, |rec| {
         rec.session_id = Some(sid.clone());
         rec.worktree = Some(wt.path.clone());
         rec.branch = Some(wt.branch.clone());
         rec.model = Some(model_name);
         rec.started = Some(now_secs());
     });
+    // Cancelled (or given up on) while starting: don't leave the thread running.
+    if rec.is_none_or(|r| r.state != TaskState::Running) {
+        app.chats.stop(&sid);
+    }
     app.bus.emit(AppEvent::Thread(ThreadEvent::Created {
         project_id: t.project_id.clone(),
         session_id: sid,
@@ -1038,13 +1069,23 @@ pub async fn refresh(app: &Arc<App>, id: &str) -> bool {
     };
     let changed = st.state != t.state || st.summary != t.summary || st.error != t.error || st.branch != t.branch || st.progress != t.progress;
     let mut has_patch = t.has_patch;
+    let mut patch_error = None;
     if st.state == TaskState::Done && st.has_patch && !t.has_patch {
-        has_patch = fetch_patch(app, &t).await.is_ok();
+        match fetch_patch(app, &t).await {
+            Ok(()) => has_patch = true,
+            // Done is final and never polled again, so keep the task open and retry the
+            // download on the next poll rather than losing the result.
+            Err(_) if t.misses < PATCH_FETCH_RETRIES => {
+                app.peer_tasks.update_outgoing(id, |t| t.misses += 1);
+                return false;
+            }
+            Err(e) => patch_error = Some(format!("Couldn't fetch the changes from {}: {e:#}", t.peer_name)),
+        }
     }
     let updated = app.peer_tasks.update_outgoing(id, |rec| {
         rec.state = st.state;
         rec.summary = st.summary.clone();
-        rec.error = st.error.clone();
+        rec.error = st.error.clone().or_else(|| patch_error.clone());
         rec.model = st.model.clone();
         rec.branch = st.branch.clone();
         rec.remote_project = st.project.clone();
@@ -1508,8 +1549,9 @@ mod tests {
         trim_finished(&mut v, |t| t.0, |t| t.1);
         assert_eq!(v.iter().filter(|t| t.0).count(), 40, "fewer than the cap: all kept");
         let mut v: Vec<(bool, u64)> = (0..120).map(|i| (true, i)).collect();
-        trim_finished(&mut v, |t| t.0, |t| t.1);
+        let dropped = trim_finished(&mut v, |t| t.0, |t| t.1);
         assert_eq!(v.len(), KEEP_FINISHED);
+        assert_eq!(dropped.len(), 120 - KEEP_FINISHED);
         assert_eq!(v[0].1, 70);
     }
 

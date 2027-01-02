@@ -2,7 +2,7 @@
 //! (nested bullet/numbered lists), tables with merged cells, inline images, text boxes and
 //! footnotes/endnotes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
@@ -212,7 +212,12 @@ struct Ctx<'a> {
     footnotes: HashMap<String, Element>,
     endnotes: HashMap<String, Element>,
     rendered_notes: Vec<String>,
+    /// Notes being rendered right now, so a note that references itself can't recurse.
+    open_notes: HashSet<(bool, String)>,
 }
+
+/// Most foot- and endnotes rendered; notes referencing other notes could otherwise multiply.
+const MAX_NOTES: usize = 5_000;
 
 /// Paragraph-level information gathered while rendering inline content.
 #[derive(Default)]
@@ -504,12 +509,18 @@ impl Ctx<'_> {
                         } else {
                             self.endnotes.get(id).cloned()
                         };
-                        if let Some(note) = note {
+                        let key = (is_foot, id.to_string());
+                        if let Some(note) = note
+                            && self.rendered_notes.len() < MAX_NOTES
+                            && !self.open_notes.contains(&key)
+                        {
                             let n = self.rendered_notes.len() + 1;
                             // Reserve the slot first so nested references number correctly.
                             self.rendered_notes.push(String::new());
+                            self.open_notes.insert(key.clone());
                             let mut body = String::new();
                             self.render_blocks(&note, &mut body, depth + 1);
+                            self.open_notes.remove(&key);
                             self.rendered_notes[n - 1] = body;
                             out.push_str(&format!("<sup class=\"fn\">{n}</sup>"));
                         }
@@ -726,6 +737,7 @@ pub(super) fn convert(path: &Path) -> anyhow::Result<Converted> {
         footnotes,
         endnotes,
         rendered_notes: Vec::new(),
+        open_notes: HashSet::new(),
     };
     let mut out = String::new();
     ctx.render_blocks(body, &mut out, 0);
@@ -791,6 +803,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_sanitized(&preview.body_html);
         preview.body_html
+    }
+
+    #[test]
+    fn self_referencing_footnotes_do_not_recurse() {
+        let dir = std::env::temp_dir().join(format!("sv-docx-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.docx");
+        let document = doc(r#"<w:p><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#);
+        let reference = r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#;
+        let footnotes = format!(
+            r#"<?xml version="1.0"?><w:footnotes xmlns:w="urn:w"><w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r>{}</w:p></w:footnote></w:footnotes>"#,
+            reference.repeat(4)
+        );
+        write_zip(
+            &path,
+            &[("word/document.xml", document.as_bytes()), ("word/footnotes.xml", footnotes.as_bytes())],
+        );
+        let preview = render_document_preview(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(preview.body_html.contains("Note"), "{}", preview.body_html);
+        assert_eq!(preview.body_html.matches("<sup class=\"fn\">").count(), 1, "{}", preview.body_html);
     }
 
     #[test]
