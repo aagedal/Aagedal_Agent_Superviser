@@ -4,6 +4,19 @@ All notable changes to **Agent Superviser** are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2027-01-02
+
+### Entropy `v0.23.0`
+- **Upgraded Entropy harness (`v0.22.0` → `v0.23.0`)**: Before saying tests or the build pass, the agent is asked to run the check if it edited files since the last run, the run failed, or it skipped a check you asked for. At the step limit it writes a real summary instead of a canned message. Shell commands ending in `&` now run as tracked background jobs, and the agent is told when one finishes. Tool-call errors are clearer, and an interrupted edit is reported accurately on `/continue`.
+- **Safer sandboxed commands**: Commands in Entropy's sandbox can no longer read Agent Superviser's local API key. The agent can no longer edit files inside `.git` without a command you approve. Git in agent commands no longer treats a look-alike bare repository as real.
+- **Reprocess notices**: On a long conversation, changing the model or the tool list shows how many tokens the model will read again. In Superviser this includes switching a built-in thread between Plan and Build, since Plan mode offers fewer tools.
+
+### Fixes
+- **Machines**: A finished task's changes are no longer lost when downloading them fails once. Approving twice no longer starts a task twice. A task cancelled while its model loads no longer starts anyway. Machines turned off also refuses connections that were already open. Old tasks' patch files are deleted with them (#152).
+- **Downloads**: Cancelling a paused download also removes its segment map, so downloading the same file again no longer fails the checksum at the end. Cancelling a paused knowledge download no longer deletes another knowledge download's partial file. The speed no longer shows absurd values right after Resume (#152).
+- **Usage limits and broadcast mode**: Words such as "thus" or "Monthly" are no longer read as a weekday, which could push a reset days out. The countdown shows "1h" instead of "60m". IPv6 addresses next to a colon are now masked (#152).
+- **Document previews**: Files crafted to blow up are bounded: self-referencing DOCX footnotes, and ODT tables with repeated rows and columns. XLSX rows stored out of order no longer crash debug builds or lose cells. Binary data in RTF files is no longer read as text (#152).
+
 ### Machines (T3 Code–inspired, local first)
 - **Find and pair your other machines**: Settings → **Machines** (off by default) finds other Agent Superviser machines on the same network over mDNS (`_superviser._tcp`), or takes a typed address for networks like Tailscale. Before pairing, a machine only shows its name, version and whether it has a pairing code open. To pair, choose **Show code** on one machine and type the 8-digit code on the other (shown as `1234 5678`). The code is checked with SPAKE2 over mutual TLS and tied to both machines' certificates, so a machine in the middle gets one guess instead of a hundred million, and each side then pins the other's certificate fingerprint (shown next to each machine). Codes expire after 5 minutes or 5 tries. **Unpair** revokes a machine at once (#147).
 - **Each machine decides what the other may do here**, one way: **Use my loaded models**, **Load models here when asked**, and **Tasks** (Off / Ask each time / Allow). Everything starts off except what you choose when showing the code (#147).
