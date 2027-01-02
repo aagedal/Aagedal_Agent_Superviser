@@ -111,6 +111,7 @@ pub(crate) fn router(state: ServerState) -> Router {
         .route("/peer/v1/info", get(info))
         .route("/peer/v1/openai/{*rest}", any(openai))
         .merge(crate::peer_tasks::routes())
+        .merge(crate::peer_updates::routes())
         .with_state(state)
 }
 
@@ -240,6 +241,7 @@ pub(crate) fn info_for(app: &App, peer: &PairedPeer) -> PeerInfo {
         tasks_running,
         models,
         projects,
+        update: Some(app.update_info()),
     }
 }
 

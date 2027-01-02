@@ -658,6 +658,8 @@ pub struct SettingsWindow {
     machines_pairing_busy: bool,
     machines_pair_models: bool,
     machines_pair_tasks: bool,
+    machines_pair_updates: bool,
+    machines_updating: bool,
     confirm_forget_machine: Option<String>,
     logs_files: Vec<logs_tab::LogFileEntry>,
     logs_selected: Option<std::path::PathBuf>,
@@ -1045,7 +1047,7 @@ impl SettingsWindow {
         });
         let machines_address_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("big-box.local or 192.168.1.20"));
-        let machines_code_input = cx.new(|cx| InputState::new(window, cx).placeholder("123 456"));
+        let machines_code_input = cx.new(|cx| InputState::new(window, cx).placeholder("1234 5678"));
         let mcp_name_sub = cx.subscribe_in(
             &mcp_add_name_input,
             window,
@@ -1444,6 +1446,8 @@ impl SettingsWindow {
             machines_pairing_busy: false,
             machines_pair_models: true,
             machines_pair_tasks: false,
+            machines_pair_updates: false,
+            machines_updating: false,
             confirm_forget_machine: None,
             logs_files: Vec::new(),
             logs_selected: None,

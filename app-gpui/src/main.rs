@@ -28,6 +28,7 @@ mod setup;
 mod theme;
 mod tray;
 mod turn_notify;
+mod update_restart;
 mod ui;
 mod windows;
 
@@ -434,6 +435,7 @@ fn main() {
             crate::memory_alert::start(&backend, cx);
             crate::native_notify::install(cx);
             crate::turn_notify::start(&backend, cx);
+            crate::update_restart::start(&backend, cx);
 
             // Closing the last window hides the Dock icon while keeping the menu bar app alive.
             cx.on_window_closed(|cx, window_id| {

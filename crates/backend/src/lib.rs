@@ -26,6 +26,7 @@ pub mod notify;
 pub mod omni_duplex;
 pub mod paused_downloads;
 pub mod peer_tasks;
+pub mod peer_updates;
 pub mod peers;
 pub mod pr_watch;
 pub mod project_apps;
